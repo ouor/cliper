@@ -32,7 +32,8 @@ impl Platform {
 pub enum Container {
     /// fragmented MP4 (moof/mdat) — audio runs range-fetchable
     Fmp4,
-    /// MPEG-TS — audio PID interleaved, whole segment needed
+    /// MPEG-TS — audio PID interleaved, whole segment needed (unless the audio
+    /// comes from [`Source::progressive`])
     Ts,
 }
 
@@ -112,6 +113,17 @@ pub struct AudioTrack {
     pub language: Option<String>,
 }
 
+/// chzzk general VOD: the faststart progressive MP4 that carries the same AAC
+/// frames as the TS segments. Its sample table lets the audio be range-fetched
+/// (a few % of the bytes) instead of downloading whole TS segments.
+#[derive(Clone)]
+pub struct Progressive {
+    pub url: String,
+    /// file size in bytes (0 if unknown)
+    pub size: u64,
+    pub audio: std::sync::Arc<crate::hls::mp4::ProgressiveAudio>,
+}
+
 #[derive(Clone)]
 pub struct AudioFallback {
     pub playlist: MediaPlaylist,
@@ -136,6 +148,8 @@ pub struct Source {
     /// needed where a cold Range GET can poison the edge cache (chzzk).
     pub warm_head: bool,
     pub default_workers: usize,
+    /// where the audio is range-fetched from instead of `playlist` (TS only)
+    pub progressive: Option<Progressive>,
     pub raw: serde_json::Value,
     pub http: Http,
 }

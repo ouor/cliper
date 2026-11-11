@@ -3,7 +3,9 @@
 //! fMP4: per fragment, read the `moof` (small) and range-fetch only the audio
 //! runs listed in its `trun`, skipping video `mdat`; raw AAC is re-wrapped in
 //! ADTS. Handles any number of fragments (chzzk: two bands, SOOP: tail block).
-//! MPEG-TS: whole segment, demux the audio PID.
+//! MPEG-TS: whole segment, demux the audio PID — or, when the platform also
+//! offers a progressive MP4 of the same encode (chzzk), range-fetch each
+//! segment's AAC frames from that file instead.
 //!
 //! Output is a lossless ADTS stream plus a per-segment frame index, which pins
 //! every segment to an exact sample offset on the audio timeline.
@@ -21,7 +23,7 @@ use super::mp4::{self, AudioConfig};
 use super::ts;
 use crate::http::{Http, NetError};
 use crate::progress::{Cancelled, CancellationToken, Progress, ProgressFn};
-use crate::source::{Container, Source};
+use crate::source::{Container, Progressive, Source};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExtractError {
@@ -171,6 +173,56 @@ async fn extract_ts(http: &Http, url: &str, retries: u32) -> Result<(Vec<Vec<u8>
     Ok((frames, seg.len() as u64, total.unwrap_or(seg.len() as u64)))
 }
 
+/// Sample index where each playlist segment's audio begins (`len` = segments + 1)
+/// when the AAC comes from the progressive MP4. The TS packager cuts the audio
+/// 1/15 s ahead of each EXTINF boundary on the presentation timeline (edit-list
+/// priming skipped); this reproduced the TS demux frame for frame on every
+/// segment of two chzzk VODs, so a TS segment fallback fits seamlessly.
+fn progressive_split(durations: &[f64], skip: u64, sample_rate: u32, total: usize) -> Vec<usize> {
+    const LEAD: f64 = 1.0 / 15.0;
+    let mut out = vec![0];
+    let mut b = 0.0;
+    for d in &durations[..durations.len().saturating_sub(1)] {
+        b += d;
+        let k = (((b - LEAD) * sample_rate as f64 + skip as f64) / 1024.0).ceil().max(0.0) as usize;
+        out.push(k.clamp(*out.last().unwrap(), total));
+    }
+    out.push(total);
+    out
+}
+
+/// AAC samples `[k0, k1)` of the progressive MP4, ADTS-framed like a TS demux;
+/// samples stored back to back come in one Range request.
+async fn extract_progressive(http: &Http, pd: &Progressive, k0: usize, k1: usize, retries: u32) -> Result<(Vec<Vec<u8>>, u64, u64), NetError> {
+    let s = &pd.audio.samples[k0..k1];
+    let mut frames = Vec::with_capacity(s.len());
+    let mut fetched = 0u64;
+    let mut i = 0;
+    while i < s.len() {
+        let mut j = i + 1;
+        while j < s.len() && s[j].0 == s[j - 1].0 + s[j - 1].1 as u64 {
+            j += 1;
+        }
+        let (a, b) = (s[i].0, s[j - 1].0 + s[j - 1].1 as u64);
+        let (buf, _) = http.get_range(&pd.url, a, b - 1, retries).await?;
+        fetched += buf.len() as u64;
+        if (buf.len() as u64) < b - a {
+            return Err(NetError::ShortRead { got: buf.len(), want: (b - a) as usize });
+        }
+        for &(o, z) in &s[i..j] {
+            let p = (o - a) as usize;
+            let mut f = pd.audio.config.adts_header(z as usize).to_vec();
+            f.extend_from_slice(&buf[p..p + z as usize]);
+            frames.push(f);
+        }
+        i = j;
+    }
+    // the file bytes this segment spans (video included), for the savings figure
+    let next = pd.audio.samples.get(k1).map_or(pd.size, |x| x.0);
+    let span = s.first().map_or(0, |x| next.saturating_sub(x.0));
+    Ok((frames, fetched, span.max(fetched)))
+}
+
 /// One silent AAC access unit (raw, no ADTS header) for `cfg`, encoded by ffmpeg.
 fn silent_frame(cfg: &AudioConfig) -> Result<Vec<u8>, ExtractError> {
     let mut c = crate::audio::ffmpeg::command();
@@ -250,7 +302,11 @@ pub async fn extract_audio(
         return Err(fmt_err("selected range contains no segments"));
     }
 
-    let (cfg, tid): (AudioConfig, u32) = if is_ts {
+    let pd = src.progressive.as_ref().filter(|_| is_ts);
+    let pd_split = pd.map(|p| Arc::new(progressive_split(&pl.durations, p.audio.skip, p.audio.config.sample_rate(), p.audio.samples.len())));
+    let (cfg, tid): (AudioConfig, u32) = if let Some(p) = pd {
+        (p.audio.config, 0)
+    } else if is_ts {
         // TS has no init segment: probe the first segment for the AAC config.
         let (probe, _) = src.http.get_full(&pl.segments[first], 4).await?;
         let frames = ts::extract_audio(&probe);
@@ -293,11 +349,23 @@ pub async fn extract_audio(
         }
         let cancel = cancel.clone();
         let fetched_total = fetched_total.clone();
+        let pd_job = pd.cloned().zip(pd_split.clone()).map(|(p, sp)| (p, sp[idx], sp[idx + 1]));
         async move {
             if cancel.is_cancelled() {
                 return Err(ExtractError::Cancelled(Cancelled));
             }
             let mut last_err = None;
+            // progressive MP4 first; on failure the TS segment itself (same split)
+            if let Some((p, k0, k1)) = &pd_job {
+                match extract_progressive(&http, p, *k0, *k1, 3).await {
+                    Ok((frames, fetched, seg_size)) => {
+                        fetched_total.fetch_add(fetched, Ordering::Relaxed);
+                        return Ok(SegOut { frames, fetched, seg_size, tier: 0, cfg });
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let tier0 = usize::from(pd_job.is_some());
             for (tier, (u, (tid, tcfg))) in urls.iter().enumerate() {
                 // fail fast on a variant with a fallback behind it (a CDN-truncated
                 // copy never heals via retry); full retry budget only on the last.
@@ -306,7 +374,7 @@ pub async fn extract_audio(
                 match r {
                     Ok((frames, fetched, seg_size)) if !frames.is_empty() || tier + 1 == urls.len() => {
                         fetched_total.fetch_add(fetched, Ordering::Relaxed);
-                        return Ok(SegOut { frames, fetched, seg_size, tier, cfg: *tcfg });
+                        return Ok(SegOut { frames, fetched, seg_size, tier: tier + tier0, cfg: *tcfg });
                     }
                     Ok(_) => {
                         last_err = Some(NetError::Truncated { have: 0, need: 0, url: crate::http::redact(u) });
@@ -402,4 +470,14 @@ pub async fn extract_audio(
         fallback_segments: fallbacks,
         elapsed_sec: t0.elapsed().as_secs_f64(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn progressive_split_matches_ts() {
+        // chzzk 15580393 (4 s segments, 2048 priming samples): TS demux gave 187, 187, 188, …
+        let s = super::progressive_split(&[4.0; 4], 2048, 48000, 900);
+        assert_eq!(s, vec![0, 187, 374, 562, 900]);
+    }
 }

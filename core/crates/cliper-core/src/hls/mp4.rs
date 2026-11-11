@@ -336,6 +336,72 @@ pub fn parse_audio_config(init: &[u8]) -> AudioConfig {
     inner(init).unwrap_or_default()
 }
 
+/// The audio track of a progressive (non-fragmented) MP4, from its `moov`.
+#[derive(Debug, Clone)]
+pub struct ProgressiveAudio {
+    pub config: AudioConfig,
+    /// absolute `(offset, size)` of every audio sample, in decode order
+    pub samples: Vec<(u64, u32)>,
+    /// leading PCM samples the edit list skips (encoder priming)
+    pub skip: u64,
+}
+
+/// Expand the `soun` track's `stsc` × `stco`/`co64` × `stsz` into sample
+/// positions, so a faststart MP4's AAC can be range-fetched without its video.
+pub fn progressive_audio(moov: &[u8]) -> Option<ProgressiveAudio> {
+    let mo = find_box(moov, &[b"moov"], 0, moov.len())?;
+    for trak in all_boxes(moov, b"trak", mo.body(), mo.end()) {
+        let hdlr = find_box(moov, &[b"mdia", b"hdlr"], trak.body(), trak.end())?;
+        if moov.get(hdlr.body() + 8..hdlr.body() + 12)? != b"soun" {
+            continue;
+        }
+        let stbl = find_box(moov, &[b"mdia", b"minf", b"stbl"], trak.body(), trak.end())?;
+        // body of a full box, past version/flags
+        let full = |t: &[u8; 4]| find_box(moov, &[t], stbl.body(), stbl.end()).map(|b| b.body() + 4);
+        let offsets: Vec<u64> = match full(b"co64") {
+            Some(p) => (0..be32(moov, p)? as usize).map(|i| be64(moov, p + 4 + i * 8)).collect::<Option<_>>()?,
+            None => {
+                let p = full(b"stco")?;
+                (0..be32(moov, p)? as usize).map(|i| be32(moov, p + 4 + i * 4).map(u64::from)).collect::<Option<_>>()?
+            }
+        };
+        let p = full(b"stsz")?;
+        let (fixed, count) = (be32(moov, p)?, be32(moov, p + 4)? as usize);
+        let sizes: Vec<u32> = if fixed != 0 { vec![fixed; count] } else { (0..count).map(|i| be32(moov, p + 8 + i * 4)).collect::<Option<_>>()? };
+        let p = full(b"stsc")?;
+        // (first chunk, samples per chunk)
+        let stsc: Vec<(u32, u32)> = (0..be32(moov, p)? as usize)
+            .map(|i| Some((be32(moov, p + 4 + i * 12)?, be32(moov, p + 8 + i * 12)?)))
+            .collect::<Option<_>>()?;
+        let mut samples = Vec::with_capacity(count);
+        for (k, &(first, per)) in stsc.iter().enumerate() {
+            let last = stsc.get(k + 1).map_or(offsets.len(), |e| (e.0 as usize).saturating_sub(1));
+            for chunk in (first as usize).checked_sub(1)?..last {
+                let mut o = *offsets.get(chunk)?;
+                for _ in 0..per {
+                    let z = *sizes.get(samples.len())?;
+                    samples.push((o, z));
+                    o += z as u64;
+                }
+            }
+        }
+        let config = parse_audio_config(&moov[trak.start..trak.end()]);
+        // first edit's media_time, converted from the track timescale to samples
+        let skip = (|| {
+            let md = find_box(moov, &[b"mdia", b"mdhd"], trak.body(), trak.end())?;
+            let v1 = *moov.get(md.body())? == 1;
+            let timescale = be32(moov, md.body() + if v1 { 20 } else { 12 })? as u64;
+            let el = find_box(moov, &[b"edts", b"elst"], trak.body(), trak.end())?;
+            let media_time =
+                if *moov.get(el.body())? == 1 { be64(moov, el.body() + 16)? as i64 } else { be32(moov, el.body() + 12)? as i32 as i64 };
+            Some(media_time.max(0) as u64 * config.sample_rate() as u64 / timescale.max(1))
+        })()
+        .unwrap_or(0);
+        return Some(ProgressiveAudio { config, samples, skip });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +411,34 @@ mod tests {
         v.extend_from_slice(typ);
         v.extend_from_slice(body);
         v
+    }
+
+    fn full_box(typ: &[u8; 4], words: &[u32]) -> Vec<u8> {
+        let mut body = vec![0u8; 4];
+        for w in words {
+            body.extend_from_slice(&w.to_be_bytes());
+        }
+        bx(typ, &body)
+    }
+
+    #[test]
+    fn progressive_sample_table() {
+        // 3 chunks: 2 + 2 + 1 samples; elst skips 2048 samples at 48 kHz
+        let stbl = [
+            full_box(b"stsc", &[2, 1, 2, 1, 3, 1, 1]),
+            full_box(b"stco", &[3, 1000, 5000, 9000]),
+            full_box(b"stsz", &[0, 5, 10, 11, 12, 13, 14]),
+        ]
+        .concat();
+        let mdhd = full_box(b"mdhd", &[0, 0, 48000, 0, 0]);
+        let hdlr = full_box(b"hdlr", &[0, u32::from_be_bytes(*b"soun"), 0, 0, 0]);
+        let mdia = bx(b"mdia", &[mdhd, hdlr, bx(b"minf", &bx(b"stbl", &stbl))].concat());
+        let edts = bx(b"edts", &full_box(b"elst", &[1, 1000, 2048, 0x10000]));
+        let video = bx(b"trak", &bx(b"mdia", &full_box(b"hdlr", &[0, u32::from_be_bytes(*b"vide"), 0, 0, 0])));
+        let moov = bx(b"moov", &[video, bx(b"trak", &[edts, mdia].concat())].concat());
+        let a = progressive_audio(&moov).unwrap();
+        assert_eq!(a.samples, vec![(1000, 10), (1010, 11), (5000, 12), (5012, 13), (9000, 14)]);
+        assert_eq!(a.skip, 2048);
     }
 
     /// Synthetic 2-track fragment: moof (default-base-is-moof) + mdat [audio | video].

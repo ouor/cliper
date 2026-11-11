@@ -146,6 +146,7 @@ pub async fn resolve(video_id: &str, cookies: Option<&BTreeMap<String, String>>)
         raw["soop_station"] = station.clone();
     }
     Ok(Source {
+        progressive: None,
         info: SourceInfo {
             platform: Platform::Soop,
             video_id: video_id.to_string(),

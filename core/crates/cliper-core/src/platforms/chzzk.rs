@@ -3,16 +3,18 @@
 //! * **live rewind** — `liveRewindPlaybackJson` carries an fMP4 HLS master.
 //! * **general VOD** — playback from the Naver Playback API (`vodplay`) keyed by
 //!   `videoId`+`inKey`, pointing to MPEG-TS segments whose playlist token query
-//!   (`_lsu_sa_=…`) must be propagated to every variant/segment URL.
+//!   (`_lsu_sa_=…`) must be propagated to every variant/segment URL. Video comes
+//!   from the TS segments; audio is range-fetched from the progressive MP4 the
+//!   same API offers ([`Progressive`]), falling back to whole TS segments.
 
 use std::collections::BTreeMap;
 
 use regex::Regex;
 use serde_json::Value;
 
-use crate::hls::m3u8;
+use crate::hls::{m3u8, mp4};
 use crate::http::Http;
-use crate::source::{Catalog, Channel, Container, Platform, ResolveError, Source, SourceInfo, pick_variant};
+use crate::source::{Catalog, Channel, Container, Platform, Progressive, ResolveError, Source, SourceInfo, pick_variant};
 
 const API: &str = "https://api.chzzk.naver.com";
 const HEADERS: &[(&str, &str)] = &[
@@ -158,6 +160,7 @@ async fn resolve_rewind(http: Http, master_url: &str, content: Value, video_id: 
         head_hint: 32768,
         warm_head: true,
         default_workers: 4,
+        progressive: None,
         raw: serde_json::json!({ "chzzk_video": content }),
         http,
     })
@@ -172,6 +175,11 @@ async fn resolve_ts(http: Http, content: Value, video_id: &str) -> Result<Source
     let url = format!("https://apis.naver.com/neonplayer/vodplay/v2/playback/{vid}?key={key}");
     let playback: Value = serde_json::from_slice(&http.get_bytes(&url).await?)
         .map_err(|e| ResolveError::Malformed(format!("chzzk playback JSON: {e}")))?;
+    let mut notes = Vec::new();
+    let progressive = progressive(&http, &playback).await.unwrap_or_else(|e| {
+        notes.push(format!("progressive MP4 unusable ({e}); audio falls back to whole TS segments"));
+        None
+    });
     let master_url = playback["period"]
         .as_array()
         .into_iter()
@@ -186,9 +194,9 @@ async fn resolve_ts(http: Http, content: Value, video_id: &str) -> Result<Source
     if variants.is_empty() {
         return Err(ResolveError::Malformed("chzzk: no variant streams in master playlist.".into()));
     }
-    // TS has no range trick (audio is interleaved), so whole segments are pulled:
-    // analyse from the lightest variant (64k audio is as good as 192k for song
-    // detection, docs/03); export later uses the downloaded clip's own audio.
+    // Audio normally comes from the progressive MP4. Without it (or for a segment
+    // it fails on) whole TS segments are pulled, so take the lightest variant:
+    // 64k audio is as good as 192k for song detection; export uses the clip's own.
     let audio_variant = variants.iter().enumerate().min_by_key(|(_, v)| v.pixels()).map(|x| x.0).unwrap_or(0);
     let vurl = variants[audio_variant].url.clone();
     let playlist = m3u8::parse_media(&http.get_text(&vurl).await?, &vurl, token.as_deref());
@@ -204,8 +212,10 @@ async fn resolve_ts(http: Http, content: Value, video_id: &str) -> Result<Source
             "chzzk VOD {video_id}: media playlist missing segments (playback token may have expired)."
         )));
     }
+    let mut info = info(&content, video_id, Container::Ts, variants, audio_variant);
+    info.notes = notes;
     Ok(Source {
-        info: info(&content, video_id, Container::Ts, variants, audio_variant),
+        info,
         playlist,
         init: Vec::new(),
         audio_fallbacks,
@@ -213,9 +223,46 @@ async fn resolve_ts(http: Http, content: Value, video_id: &str) -> Result<Source
         head_hint: 32768,
         warm_head: true,
         default_workers: 4,
+        progressive,
         raw: serde_json::json!({ "chzzk_video": content, "chzzk_playback": playback }),
         http,
     })
+}
+
+/// The highest-resolution faststart MP4 (`video/mp4`) the Playback API offers,
+/// with its audio sample table read from the `moov` up front. `Ok(None)` when
+/// none is offered.
+async fn progressive(http: &Http, playback: &Value) -> Result<Option<Progressive>, String> {
+    let best = playback["period"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p["adaptationSet"].as_array().into_iter().flatten())
+        .filter(|a| a["mimeType"] == "video/mp4")
+        .flat_map(|a| a["representation"].as_array().into_iter().flatten())
+        .filter_map(|r| Some((r["width"].as_u64().unwrap_or(0) * r["height"].as_u64().unwrap_or(0), s(&r["baseURL"][0]["value"])?)))
+        .max_by_key(|x| x.0);
+    let Some((_, url)) = best else { return Ok(None) };
+    let (head, size) = http.get_range(&url, 0, 65535, 4).await.map_err(|e| e.to_string())?;
+    // walk top-level box headers (ftyp, moov, mdat…); a huge moov runs past `head`
+    let mut o = 0usize;
+    let moov_end = loop {
+        let Some(h) = head.get(o..o + 16) else { return Err("no moov at the start (not faststart)".into()) };
+        let mut len = u32::from_be_bytes(h[..4].try_into().unwrap()) as u64;
+        if len == 1 {
+            len = u64::from_be_bytes(h[8..16].try_into().unwrap());
+        }
+        if len < 8 {
+            return Err("malformed box header".into());
+        }
+        if &h[4..8] == b"moov" {
+            break o as u64 + len;
+        }
+        o += len as usize;
+    };
+    let (moov, _) = http.get_range(&url, o as u64, moov_end - 1, 4).await.map_err(|e| e.to_string())?;
+    let audio = mp4::progressive_audio(&moov).filter(|a| !a.samples.is_empty()).ok_or("no audio sample table in moov")?;
+    Ok(Some(Progressive { url, size: size.unwrap_or(0), audio: std::sync::Arc::new(audio) }))
 }
 
 #[cfg(test)]
