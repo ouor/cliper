@@ -52,6 +52,7 @@ export function parseTime(text: string): number | null {
   if (!/^-?[\d:.]+$/.test(t)) return null;
   const parts = t.split(":");
   if (parts.length > 3) return null;
+  if (parts.slice(1).some((p) => Number(p) >= 60)) return null;
   let s = 0;
   for (const p of parts) {
     if (p === "" || Number.isNaN(Number(p))) return null;

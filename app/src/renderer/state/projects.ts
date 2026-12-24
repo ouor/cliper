@@ -486,17 +486,19 @@ export function clearHistory(id: string) {
   useProjects.setState((s) => ({ history: { ...s.history, [id]: { undo: [], redo: [] } } }));
 }
 
-export async function updateProjectSettings(id: string, patch: Partial<Settings>) {
+/** false = not saved (already told the user). */
+export async function updateProjectSettings(id: string, patch: Partial<Settings>): Promise<boolean> {
   const p = engineState[id] ?? getProject(id);
-  if (!p) return;
+  if (!p) return false;
   const settings = { ...p.settings, ...patch };
   useProjects.setState((s) => ({ projects: { ...s.projects, [id]: { ...s.projects[id], settings } } }));
   try {
     setEngine(await call("project.update_settings", { id, settings }));
+    return true;
   } catch (e) {
-    const f = friendly(e);
-    toast(f.title, { kind: "error" });
-    setEngine(await call("project.get", { id }));
+    toast(`설정을 저장하지 못했어요. ${friendly(e).title}`, { kind: "error" });
+    await call("project.get", { id }).then(setEngine, () => {});
+    return false;
   }
 }
 
@@ -552,7 +554,9 @@ export function forgetProject(id: string) {
   useProjects.setState((s) => {
     const projects = { ...s.projects };
     delete projects[id];
-    return { projects, summaries: s.summaries.filter((x) => x.id !== id) };
+    const history = { ...s.history };
+    delete history[id];
+    return { projects, history, summaries: s.summaries.filter((x) => x.id !== id) };
   });
   void window.cliper.setState(`project:${id}`, null);
 }

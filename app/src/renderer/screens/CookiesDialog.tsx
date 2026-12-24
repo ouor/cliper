@@ -8,24 +8,30 @@ import { call } from "@/lib/rpc";
 import { friendly } from "@/lib/errors";
 import { fmtDate } from "@/lib/format";
 
-/** "NID_AUT=…; NID_SES=…", Netscape cookies.txt, or JSON export → name/value map. */
-export function parseCookies(text: string): Record<string, string> {
+const DOMAIN: Record<string, RegExp> = { chzzk: /(^|\.)naver\.com$/i, soop: /(^|\.)(sooplive\.com|sooplive\.co\.kr|afreecatv\.com)$/i };
+
+/** "NID_AUT=…; NID_SES=…", a "Cookie:" header, Netscape cookies.txt, or JSON export → name/value
+ *  map. Where the format names the site, only the platform's own cookies are taken. */
+export function parseCookies(text: string, platform = ""): Record<string, string> {
   const out: Record<string, string> = {};
-  const t = text.trim();
+  const t = text.trim().replace(/^cookie:\s*/i, "");
+  const own = (domain: unknown) => typeof domain !== "string" || !DOMAIN[platform] || DOMAIN[platform].test(domain);
   if (t.startsWith("[") || t.startsWith("{")) {
     try {
       const j = JSON.parse(t);
       const arr = Array.isArray(j) ? j : Object.entries(j).map(([name, value]) => ({ name, value }));
-      for (const c of arr) if (c && typeof c.name === "string" && typeof c.value === "string") out[c.name] = c.value;
+      for (const c of arr) if (c && typeof c.name === "string" && typeof c.value === "string" && own(c.domain)) out[c.name] = c.value;
       return out;
     } catch {
       /* fall through */
     }
   }
-  for (const line of t.split(/\r?\n/)) {
+  for (const raw of t.split(/\r?\n/)) {
+    const line = raw.replace(/^#HttpOnly_/, "");
+    if (line.startsWith("#")) continue;
     const cols = line.split("\t");
-    if (cols.length >= 7 && !line.startsWith("#")) {
-      out[cols[5]] = cols[6];
+    if (cols.length >= 7) {
+      if (own(cols[0])) out[cols[5]] = cols[6];
       continue;
     }
     for (const part of line.split(";")) {
@@ -60,7 +66,7 @@ export function CookiesDialog() {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const close = () => useApp.setState({ overlay: null });
-  const parsed = parseCookies(text);
+  const parsed = parseCookies(text, platform);
   const missing = NEEDED[platform].filter((k) => !parsed[k]);
   const count = Object.keys(parsed).length;
 

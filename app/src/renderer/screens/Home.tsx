@@ -10,12 +10,12 @@ import type { AudioTrack } from "@ipc/generated/AudioTrack";
 import type { Note } from "@ipc/generated/Note";
 import { ask, go, openSettings, toast, useApp } from "@/state/app";
 import { forgetProject, putProject, refreshList, replaceProject, useProjects } from "@/state/projects";
-import { clearInterrupted, KIND_LABEL, startJob, useJobs } from "@/state/jobs";
+import { hideInterrupted, KIND_LABEL, resumeInterrupted, useJobs } from "@/state/jobs";
 import { call } from "@/lib/rpc";
 import { friendly, type FriendlyError } from "@/lib/errors";
 import { fmtBytes, fmtDate, fmtDurationKo, fmtRelative, fmtTime } from "@/lib/format";
 import { platformLabel, projectTitle } from "@/lib/song";
-import { startAnalysis, applyDefaultSettings } from "@/lib/pipeline";
+import { addToQueue, startAnalysis, applyDefaultSettings } from "@/lib/pipeline";
 import { extractInputs, inputKind } from "@/lib/links";
 
 const VIDEO_EXT = ["mp4", "mkv", "mov", "flv", "ts", "webm", "m4v", "avi", "mka", "m4a", "wav", "mp3", "aac", "flac"];
@@ -78,7 +78,8 @@ function BroadcastCard({ r, onCancel }: { r: Resolved; onCancel: () => void }) {
   const start = async () => {
     setBusy(true);
     try {
-      if (!r.existed || !p.audio) await applyDefaultSettings(p.id, { video_height: height, audio_track: track });
+      // without its settings (audio track, quality) the analysis would run on the wrong ones
+      if ((!r.existed || !p.audio) && !(await applyDefaultSettings(p.id, { video_height: height, audio_track: track }))) return;
       go({ name: "workspace", projectId: p.id, mode: "review" });
       if (!p.audio || !p.detection) await startAnalysis(p.id, !p.audio);
     } catch (e) {
@@ -90,7 +91,7 @@ function BroadcastCard({ r, onCancel }: { r: Resolved; onCancel: () => void }) {
   };
 
   return (
-    <div className="bcard" onKeyDown={(e) => e.key === "Enter" && !busy && void start()}>
+    <div className="bcard" onKeyDown={(e) => e.key === "Enter" && !busy && !(e.target as HTMLElement).closest("button") && void start()}>
       <Thumb url={src.catalog.thumbnail} platform={src.platform} size="lg" />
       <div className="bcard-main">
         <div className="bcard-title">{src.title}</div>
@@ -183,7 +184,7 @@ function ContinueCard({ s }: { s: ProjectSummary }) {
           {night ? "🌙 밤사이 완료" : "이어서 할 작업"} · {fmtRelative(s.updated_at)}
         </div>
         <div className="cc-title ellipsis">{s.title || s.id}</div>
-        <div className="cc-meta">{parts.join(" · ") || "곡 찾기 전"}</div>
+        <div className="cc-meta">{parts.join(" · ") || (!s.has_detection ? "곡 찾기 전" : s.songs ? "검수를 마쳤어요" : "곡 없음")}</div>
       </div>
       <span className="btn primary sm">
         이어서 하기 <ArrowRight size={14} />
@@ -228,7 +229,7 @@ function ProjectRow({ s, usage, onChanged }: { s: ProjectSummary; usage?: Storag
     }
   };
   return (
-    <div className="proj-row" role="button" tabIndex={0} onClick={() => go({ name: "workspace", projectId: s.id, mode: "review" })} onKeyDown={(e) => e.key === "Enter" && go({ name: "workspace", projectId: s.id, mode: "review" })}>
+    <div className="proj-row" role="button" tabIndex={0} onClick={() => go({ name: "workspace", projectId: s.id, mode: "review" })} onKeyDown={(e) => e.key === "Enter" && e.target === e.currentTarget && go({ name: "workspace", projectId: s.id, mode: "review" })}>
       <Thumb url={s.thumbnail} platform={s.platform} />
       <div className="grow">
         <div className="pr-title ellipsis">
@@ -327,12 +328,14 @@ export function Home() {
     inputRef.current?.focus();
   }, []);
 
+  const resolving = useRef(false);
   const resolve = async (input: string) => {
     setError(null);
     setResolved(null);
     setMulti(null);
     // no client-side rejection: the engine's UNRECOGNIZED_INPUT is the source of truth
-    if (!input.trim()) return;
+    if (!input.trim() || resolving.current) return;
+    resolving.current = true;
     setLoading(true);
     const before = new Set(useProjects.getState().summaries.map((s) => s.id));
     try {
@@ -343,6 +346,7 @@ export function Home() {
     } catch (e) {
       setError(friendly(e));
     } finally {
+      resolving.current = false;
       setLoading(false);
     }
   };
@@ -383,7 +387,7 @@ export function Home() {
   const addQueue = async () => {
     if (!multi) return;
     try {
-      await call("queue.add", { inputs: multi, through });
+      await addToQueue(multi, through);
       toast(`방송 ${multi.length}개를 대기열에 넣었어요. 순서대로 ${through === "clips" ? "영상 받기" : "곡 찾기"}까지 처리해요.`, { kind: "ok", action: { label: "작업 현황", run: () => useApp.setState({ jobsOpen: true }) } });
       setMulti(null);
       setText("");
@@ -393,15 +397,7 @@ export function Home() {
   };
 
   const resume = async () => {
-    const list = interrupted;
-    clearInterrupted();
-    for (const r of list) {
-      try {
-        await startJob(r.method, r.params as never, { label: r.label });
-      } catch (e) {
-        toast(friendly(e).title, { kind: "error" });
-      }
-    }
+    await resumeInterrupted();
     useApp.setState({ jobsOpen: true });
   };
 
@@ -554,7 +550,7 @@ export function Home() {
                   )}
                 </div>
                 <div className="actions">
-                  {error.action === "retry" && (
+                  {(error.action === "retry" || error.action === "cookies") && (
                     <button className="btn sm subtle" onClick={() => handleText(text)}>
                       다시 시도
                     </button>
@@ -611,7 +607,7 @@ export function Home() {
               <History size={15} />
               <span className="grow">지난번에 멈춘 작업 {interrupted.length}개가 있어요. 다 받은 영상과 내보낸 곡은 건너뛰고 이어서 해요(소리 받기는 처음부터 다시 받아요).</span>
               <div className="actions">
-                <button className="btn sm ghost" onClick={() => clearInterrupted()}>
+                <button className="btn sm ghost" onClick={() => hideInterrupted()}>
                   나중에
                 </button>
                 <button className="btn sm primary" onClick={() => void resume()}>
@@ -645,7 +641,7 @@ export function Home() {
                     </span>
                     <span className="grow ellipsis">{(q.project_id && summaries.find((s) => s.id === q.project_id)?.title) || q.input}</span>
                     {q.status === "failed" && <span className="faint ellipsis" style={{ maxWidth: 260 }}>{friendly(q.error).title}</span>}
-                    {q.status === "done" && q.project_id && (
+                    {(q.status === "done" || q.status === "failed") && q.project_id && summaries.some((s) => s.id === q.project_id && s.has_detection) && (
                       <button className="btn xs subtle" onClick={() => go({ name: "workspace", projectId: q.project_id!, mode: "review" })}>
                         검수하기
                       </button>

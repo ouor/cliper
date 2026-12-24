@@ -4,7 +4,9 @@
 import { create } from "zustand";
 import type { VideoState } from "@ipc/generated/VideoState";
 import { call, onNotification } from "@/lib/rpc";
-import { toast } from "./app";
+import { openSettings, toast, useApp } from "./app";
+import { startJob } from "./jobs";
+import { friendly } from "@/lib/errors";
 import { getProject, onProjectReset } from "./projects";
 import { fmtDurationKo } from "@/lib/format";
 
@@ -68,10 +70,20 @@ export function wireVideo() {
     if (p.code === "VOD_GONE") return; // the replay banner says it (project.vod)
     const sec = p.failed.reduce((n, [a, b]) => n + (b - a), 0);
     const pid = p.project_id;
-    toast(`영상 ${sec > 0 ? fmtDurationKo(sec) : "일부"}를 받지 못했어요${p.code === "NETWORK" ? " · 연결이 끊겼어요" : ""}. 받은 부분은 그대로예요.`, {
+    // say why, and offer what helps: retrying doesn't bring back a login or disk space
+    const why = p.code ? friendly({ code: p.code, message: "" }) : null;
+    const action =
+      why?.action === "cookies"
+        ? { label: "로그인 쿠키 설정", run: () => useApp.setState({ overlay: "cookies" }) }
+        : why?.action === "settings"
+          ? { label: "저장 공간 정리", run: () => openSettings("storage") }
+          : p.code === "VOD_CHANGED"
+            ? { label: "소리 다시 받기", run: () => void startJob("audio.fetch", { id: pid }, { label: "소리 다시 받기" }).catch((e) => toast(friendly(e).title, { kind: "error" })) }
+            : { label: "다시 시도", run: () => void call("video.retry", { id: pid, ranges: p.failed.length ? p.failed : null }).catch((e) => toast(friendly(e).title, { kind: "error" })) };
+    toast(`영상 ${sec > 0 ? fmtDurationKo(sec) : "일부"}를 받지 못했어요. ${why ? `${why.title} ` : ""}받은 부분은 그대로예요.`, {
       kind: "warn",
-      ttl: 8000,
-      action: getProject(pid)?.vod?.status === "gone" ? undefined : { label: "다시 시도", run: () => void call("video.retry", { id: pid, ranges: p.failed.length ? p.failed : null }).catch(() => {}) },
+      ttl: 12000,
+      action: getProject(pid)?.vod?.status === "gone" ? undefined : action,
     });
   });
 }

@@ -59,10 +59,23 @@ export const useApp = create<AppStore>(() => ({
   storageFocus: null,
 }));
 
-export async function updateSettings(patch: Partial<AppSettings>) {
+let settingsSeq = 0;
+/** false = refused; what was stored before is shown again. */
+export async function updateSettings(patch: Partial<AppSettings>): Promise<boolean> {
+  const seq = ++settingsSeq;
   useApp.setState((s) => ({ settings: { ...s.settings, ...patch } }));
-  const saved = await window.cliper.setSettings(patch);
-  useApp.setState({ settings: saved });
+  let ok = true;
+  let saved: AppSettings;
+  try {
+    saved = await window.cliper.setSettings(patch);
+  } catch {
+    ok = false;
+    saved = await window.cliper.getSettings();
+    toast("이 설정은 저장할 수 없어요.", { kind: "error" });
+  }
+  // an older answer must not undo what was typed since
+  if (seq === settingsSeq) useApp.setState({ settings: saved });
+  return ok;
 }
 
 let toastId = 0;

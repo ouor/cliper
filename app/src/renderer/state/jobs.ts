@@ -137,6 +137,8 @@ export interface InterruptedJob {
   params: unknown;
   label?: string;
   projectId: string;
+  /** when it started (ms) */
+  startedAt?: number;
 }
 
 interface JobsStore {
@@ -326,7 +328,10 @@ export function wireJobs() {
     if (!cancelled) void notifyDone(useJobs.getState().jobs[p.job_id], false);
     dispatchWaiting(p.project_id);
   });
-  onNotification("queue.changed", (p) => useJobs.setState({ queue: p.queue }));
+  onNotification("queue.changed", (p) => {
+    useJobs.setState({ queue: p.queue });
+    syncBusy();
+  });
 }
 
 /** The engine went away (crash, restart, root or device change): its running jobs are gone. */
@@ -394,7 +399,11 @@ function dispatchWaiting(projectId: string) {
   for (const w of go) {
     const then = pendingThen.get(`${w.key}|${w.addedAt}`);
     pendingThen.delete(`${w.key}|${w.addedAt}`);
-    setTimeout(() => void startJob(w.method, w.params as ParamsOf<typeof w.method>, { label: w.label, then }), 200);
+    setTimeout(() => {
+      startJob(w.method, w.params as ParamsOf<typeof w.method>, { label: w.label, then }).catch((e) =>
+        toast(`${w.label ?? KIND_LABEL[w.method] ?? "기다리던 작업"}: 시작하지 못했어요. ${friendly(e).title}`, { kind: "error", action: { label: "다시 시도", run: () => void startJob(w.method, w.params as ParamsOf<typeof w.method>, { label: w.label }).catch(() => {}) } }),
+      );
+    }, 200);
   }
 }
 
@@ -406,25 +415,57 @@ export function cancelWaiting(w: Waiting) {
 // ── persistence of in-flight requests ("지난번에 멈춘 작업") ──
 type ActiveRecord = InterruptedJob;
 let active: ActiveRecord[] = [];
+/** left from before and not decided on yet ([나중에]): offered again next time */
+let later: ActiveRecord[] = [];
+const saveActive = () => window.cliper.setState("activeJobs", [...later, ...active]);
 async function rememberActive(r: ActiveRecord) {
   active = [...active.filter((a) => a.jobId !== r.jobId), r];
-  await window.cliper.setState("activeJobs", active);
+  await saveActive();
 }
 async function forgetActive(jobId: string) {
   if (!active.some((a) => a.jobId === jobId)) return;
   active = active.filter((a) => a.jobId !== jobId);
-  await window.cliper.setState("activeJobs", active);
+  await saveActive();
 }
 /** Jobs that were running when the app last closed. Called once in boot(); Home reads the store. */
 export async function takeInterrupted(): Promise<void> {
   const left = ((await window.cliper.getState<ActiveRecord[]>("activeJobs")) ?? []).filter((r) => r && r.method && (r.method as string) !== "clips.fetch");
   active = [];
-  await window.cliper.setState("activeJobs", []);
+  later = left;
   useJobs.setState({ interrupted: left });
 }
 
-export function clearInterrupted() {
+/** [나중에]: out of sight, offered again when the app next starts. */
+export function hideInterrupted() {
   useJobs.setState({ interrupted: [] });
+}
+
+/** [이어서 하기]: start what was interrupted, without the songs already exported. */
+export async function resumeInterrupted() {
+  const list = useJobs.getState().interrupted;
+  later = [];
+  useJobs.setState({ interrupted: [] });
+  await saveActive();
+  for (const r of list) {
+    try {
+      const params = await remaining(r.method, r.params, r.startedAt);
+      if (params) await startJob(r.method, params as never, { label: r.label });
+    } catch (e) {
+      toast(friendly(e).title, { kind: "error" });
+    }
+  }
+}
+
+/** The request without the songs it already exported since `since`; null = all done. */
+async function remaining(method: JobMethod, params: unknown, since?: number): Promise<unknown | null> {
+  const p = params as { id: string; song_ids?: string[] | null };
+  if (method !== "export.run" || !since || !p.song_ids) return params;
+  const proj = await call("project.get", { id: p.id });
+  const left = p.song_ids.filter((id) => {
+    const at = proj.songs.find((s) => s.id === id)?.export?.exported_at;
+    return !at || Date.parse(at) < since - 1000; // exported_at has whole seconds
+  });
+  return left.length ? { ...p, song_ids: left } : null;
 }
 
 /**
@@ -447,10 +488,14 @@ export async function startJob<M extends JobMethod>(method: M, params: ParamsOf<
       else thens.set(job_id, opts.then);
     }
     // a very fast job may already be finished: then there is nothing to resume later
-    if (useJobs.getState().jobs[job_id]?.status === "running" || !useJobs.getState().jobs[job_id]) void rememberActive({ jobId: job_id, method, params, label: opts.label, projectId });
+    if (useJobs.getState().jobs[job_id]?.status === "running" || !useJobs.getState().jobs[job_id]) void rememberActive({ jobId: job_id, method, params, label: opts.label, projectId, startedAt: Date.now() });
     return job_id;
   } catch (e) {
     if (e instanceof EngineError && e.engineCode === "BUSY") {
+      // the very same request again (double click, held key): one is enough
+      const st = useJobs.getState();
+      const same = (x: { method: string; params: unknown } | undefined) => x?.method === method && JSON.stringify(x.params) === JSON.stringify(params);
+      if (!opts.then && (runningJobs(st, projectId, method).some((j) => same(j.request)) || st.waiting.some(same))) return null;
       const w: Waiting = { key: waitKey(projectId, method), method, params, label: opts.label, projectId, addedAt: Date.now() };
       if (opts.then) pendingThen.set(`${w.key}|${w.addedAt}`, opts.then);
       useJobs.setState((s) => ({ waiting: [...s.waiting, w] }));
@@ -473,16 +518,21 @@ export async function cancelJob(jobId: string) {
 
 export async function retryJob(j: Job) {
   if (!j.request) return;
+  const { method, label } = j.request;
+  const params = await remaining(method, j.request.params, j.startedAt).catch(() => j.request!.params);
+  void forgetActive(j.id);
   upsert(j.id, { status: "cancelled" }); // hide the failed row's retry once retried
   useJobs.setState((s) => ({ order: s.order.filter((x) => x !== j.id), jobs: Object.fromEntries(Object.entries(s.jobs).filter(([k]) => k !== j.id)) }));
-  await startJob(j.request.method, j.request.params as never, { label: j.request.label });
+  if (params) await startJob(method, params as never, { label }).catch((e) => toast(friendly(e).title, { kind: "error" }));
 }
 
 export function dismissJob(id: string) {
+  void forgetActive(id);
   useJobs.setState((s) => ({ order: s.order.filter((x) => x !== id), jobs: Object.fromEntries(Object.entries(s.jobs).filter(([k]) => k !== id)) }));
 }
 
 export function clearFinished() {
+  for (const j of Object.values(useJobs.getState().jobs)) if (j.status !== "running") void forgetActive(j.id);
   useJobs.setState((s) => {
     const keep = Object.values(s.jobs).filter((j) => j.status === "running");
     return { jobs: Object.fromEntries(keep.map((j) => [j.id, j])), order: s.order.filter((id) => keep.some((j) => j.id === id)) };

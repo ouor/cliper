@@ -44,7 +44,7 @@ export function inputKind(input: string): InputKind {
 export function extractInputs(text: string): string[] {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (lines.length === 0) return [];
-  if (lines.length === 1 && inputKind(lines[0])) return [lines[0]];
+  if (lines.length === 1 && isLocalPath(lines[0])) return [lines[0]];
   const found = new Set<string>();
   for (const raw of text.split(/\s+/)) {
     const tok = raw.replace(/^[(<["'「『]+/, "").replace(/[)>\]"'」』,.;!?]+$/, "");
@@ -52,6 +52,6 @@ export function extractInputs(text: string): string[] {
     const kind = inputKind(tok);
     if (kind === "soop" || (kind === "chzzk" && (/[a-z]/i.test(tok) || /^\d{6,10}$/.test(tok)))) found.add(tok);
   }
-  if (found.size === 0 && lines.length === 1) return [lines[0]];
+  if (lines.length === 1 && (found.size === 0 || (found.size === 1 && inputKind(lines[0])))) return [lines[0]];
   return [...found];
 }

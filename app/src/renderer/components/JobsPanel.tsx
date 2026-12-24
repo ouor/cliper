@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import { Ban, CheckCircle2, Clock, Download, Loader2, Moon, Pause, Play, RotateCw, Trash2, X, XCircle } from "lucide-react";
 import { setPaused, useVideo } from "@/state/video";
-import { useApp, go, openSettings } from "@/state/app";
+import { useApp, go, openSettings, toast } from "@/state/app";
 import { cancelJob, cancelWaiting, clearFinished, dismissJob, KIND_LABEL, noteKo, retryJob, STAGE_LABEL, useJobs, type Job } from "@/state/jobs";
 import { useProjects } from "@/state/projects";
 import { Progress } from "./common";
 import { fmtDurationKo, fmtEta } from "@/lib/format";
 import { call } from "@/lib/rpc";
+import { friendly } from "@/lib/errors";
+import { addToQueue } from "@/lib/pipeline";
 import { projectTitle, songNumbers } from "@/lib/song";
 
 function useNow(ms = 1000) {
@@ -169,9 +171,23 @@ export function JobsPanel() {
                   {q.status === "waiting" && "대기 중"}
                   {q.status === "running" && (KIND_LABEL[q.step ?? ""] ?? "방송 정보 확인") + " 중"}
                   {q.status === "done" && `완료 · ${q.through === "clips" ? "영상 받기까지" : "곡 찾기까지"}`}
-                  {q.status === "failed" && (q.error?.message ?? "실패")}
+                  {q.status === "failed" && (q.error ? friendly(q.error).title : "실패")}
                   {q.status === "cancelled" && "취소함"}
                 </div>
+                {q.status === "failed" && (
+                  <div className="job-fail">
+                    <div className="row">
+                      <button className="btn xs subtle" onClick={() => void addToQueue([q.input], q.through).catch((e) => toast(friendly(e).title, { kind: "error" }))}>
+                        <RotateCw size={12} /> 다시 시도
+                      </button>
+                      {friendly(q.error).action === "cookies" && (
+                        <button className="btn xs subtle" onClick={() => useApp.setState({ overlay: "cookies" })}>
+                          로그인 쿠키 설정
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             ))}
           </section>

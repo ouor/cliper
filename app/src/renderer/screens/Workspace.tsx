@@ -36,7 +36,7 @@ function TrackPicker({ p }: { p: Project }) {
   const change = async (track: number) => {
     const r = await ask({
       title: "오디오 트랙을 바꿀까요?",
-      body: ["바꾼 트랙에서 소리를 다시 꺼내고 곡을 다시 찾아요(몇 초~1분).", "직접 고치거나 확인한 곡은 그대로 남아요. 받아 둔 영상은 그 트랙으로 다시 받아야 해요."],
+      body: ["바꾼 트랙에서 소리를 다시 꺼내고 곡을 다시 찾아요(몇 초~1분).", "직접 고치거나 확인한 곡과 확정한 멘트는 그대로 남아요. 목소리 나누기와 멘트 제안은 새 트랙으로 다시 해요."],
       icon: "question",
       buttons: [
         { id: "cancel", label: "취소", kind: "ghost" },
@@ -44,7 +44,7 @@ function TrackPicker({ p }: { p: Project }) {
       ],
     });
     if (r !== "ok") return;
-    await updateProjectSettings(p.id, { audio_track: track });
+    if (!(await updateProjectSettings(p.id, { audio_track: track }))) return;
     await startAnalysis(p.id, true).catch((e) => toast(friendly(e).title, { kind: "error" }));
   };
   return (
@@ -162,6 +162,17 @@ function NextBanner({ p }: { p: Project }) {
             소리 다시 받기
           </button>
         )}
+      </div>
+    );
+  }
+  if (p.audio && p.vod?.code === "VOD_CHANGED") {
+    return (
+      <div className="next-banner warn">
+        <AlertTriangle size={15} />
+        <span className="grow">플랫폼이 이 다시보기를 다시 만들어서, 소리를 다시 받아야 영상을 받을 수 있어요. 직접 고친 곡과 멘트는 그대로 남고, 받아 둔 영상은 새로 받아요. 시작·끝이 조금 어긋날 수 있으니 한 번 확인해 주세요.</span>
+        <button className="btn sm primary" onClick={() => void startAnalysis(p.id, true).catch((e) => toast(friendly(e).title, { kind: "error" }))}>
+          소리 다시 받기
+        </button>
       </div>
     );
   }
@@ -291,6 +302,12 @@ const STEPS: { mode: WorkspaceMode; n: string; label: string }[] = [
   { mode: "export", n: "3", label: "내보내기" },
 ];
 
+/** The song worked on last, else the first one that needs attention. */
+function firstSong(p: Project): string | null {
+  const last = projectUi(p.id).lastSongId;
+  return last && p.songs.some((s) => s.id === last) ? last : (sortSongs(p, "attention", "")[0]?.id ?? null);
+}
+
 export function Workspace({ projectId }: { projectId: string }) {
   const route = useApp((s) => s.route);
   const mode = route.name === "workspace" ? route.mode : "review";
@@ -313,19 +330,22 @@ export function Workspace({ projectId }: { projectId: string }) {
   // (re)load whenever the engine is ready (also after an engine restart) — keep the selection
   useEffect(() => {
     if (!engineReady) return;
+    let here = true;
     loadProject(projectId)
       .then((proj) => {
+        if (!here) return; // moved on to another project meanwhile
         // local recordings made before the engine listed audio tracks: reopen to fill them in
         if (proj.source?.platform === "local" && !(proj.source.audio_tracks ?? []).length) {
           void call("project.create", { input: proj.source.url }).then(putProject).catch(() => {});
         }
         const cur = useWs.getState().selected;
         if (cur && proj.songs.some((s) => s.id === cur)) return;
-        const last = projectUi(projectId).lastSongId;
-        const first = last && proj.songs.some((s) => s.id === last) ? last : sortSongs(proj, "attention", "")[0]?.id ?? null;
-        useWs.setState({ selected: first });
+        useWs.setState({ selected: firstSong(proj) });
       })
-      .catch((e) => setErr(friendly(e).title));
+      .catch((e) => here && setErr(friendly(e).title));
+    return () => {
+      here = false;
+    };
   }, [projectId, engineReady]);
 
   // select the first song to check once songs appear (e.g. right after 곡 찾기)
@@ -334,7 +354,7 @@ export function Workspace({ projectId }: { projectId: string }) {
     const st = useWs.getState();
     const proj = useProjects.getState().projects[projectId];
     if (!proj || !songCount) return;
-    if (!st.selected || !proj.songs.some((s) => s.id === st.selected)) useWs.setState({ selected: sortSongs(proj, "attention", "")[0]?.id ?? null });
+    if (!st.selected || !proj.songs.some((s) => s.id === st.selected)) useWs.setState({ selected: firstSong(proj) });
   }, [songCount, projectId]);
 
   // video: boundary top-ups, the selected song first, replay check in the background
@@ -348,6 +368,7 @@ export function Workspace({ projectId }: { projectId: string }) {
 
   // audio source by mode
   const hasAudio = !!p?.audio && !p.audio.dropped;
+  const audioRev = p?.audio ? `${p.audio.track}|${p.audio.fetched_bytes}|${p.audio.elapsed_sec}` : "";
   const total = p?.audio?.duration || p?.source?.duration || 0;
   useEffect(() => {
     if (!hasAudio) {
@@ -355,12 +376,12 @@ export function Workspace({ projectId }: { projectId: string }) {
       if (p?.audio?.dropped) void player.clearSource();
       return;
     }
-    if (mode === "review") void player.useStream(projectId, total);
+    if (mode === "review") void player.useStream(projectId, total, audioRev);
     if (mode !== "talk") player.setMode(0 as ListenMode);
     else player.setMode(1 as ListenMode);
     if (mode !== "talk") player.setMutes([], true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, hasAudio, projectId]);
+  }, [mode, hasAudio, projectId, audioRev]);
 
   // review loop range = 시작 듣기 범위 of the selected song
   useEffect(() => {
@@ -402,7 +423,9 @@ export function Workspace({ projectId }: { projectId: string }) {
         return;
       }
       if (mode === "export" && combo === "Enter") {
+        if ((e.target as HTMLElement | null)?.closest?.("button, a, summary")) return; // that button was meant
         e.preventDefault();
+        if (e.repeat) return;
         window.dispatchEvent(new Event("cliper:export-start"));
         return;
       }

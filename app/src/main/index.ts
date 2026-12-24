@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, protocol, shell, session, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
-import { existsSync, mkdirSync, promises as fsp, readFileSync, renameSync, writeFileSync, accessSync, constants as fsConst, statfsSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, promises as fsp, readFileSync, renameSync, writeFileSync, accessSync, constants as fsConst, statfsSync, statSync, mkdtempSync, rmdirSync } from "node:fs";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Engine } from "./engine";
@@ -228,6 +228,10 @@ function createWindow() {
     if (/^https:\/\//.test(url)) void shell.openExternal(url);
     return { action: "deny" };
   });
+  // a dead page can't answer anything (not even closing): load it again
+  win.webContents.on("render-process-gone", (_e, d) => {
+    if (d.reason !== "clean-exit" && !quitting) win?.webContents.reload();
+  });
   win.webContents.on("will-navigate", (e) => e.preventDefault());
   win.webContents.on("will-frame-navigate", (e) => e.preventDefault());
   win.webContents.on("will-redirect", (e) => e.preventDefault());
@@ -256,6 +260,8 @@ function folderCheck(path: string): FolderCheck {
       dir = up;
     }
     accessSync(dir, fsConst.W_OK);
+    // W_OK only sees the read-only flag on Windows: permissions show by trying
+    rmdirSync(mkdtempSync(join(dir, ".cliper-check-")));
     const st = statfsSync(dir);
     return { ok: true, free: st.bavail * st.bsize, total: st.blocks * st.bsize };
   } catch (e) {
@@ -301,6 +307,7 @@ function checkEngineParams(method: string, params: Record<string, unknown>): str
   if (method === "project.export_metadata" && params.path != null) {
     if (typeof params.path !== "string" || !savedPaths.has(resolve(params.path))) return "path not chosen by the user";
   }
+  if (method === "queue.add" && (params.settings as { output_dir?: unknown } | undefined)?.output_dir != null) return "output folder not chosen by the user";
   if (method === "project.update_settings") {
     const dir = (params.settings as { output_dir?: unknown } | undefined)?.output_dir;
     if (dir != null && (typeof dir !== "string" || !(pickedFolders.has(resolve(dir)) || knownOutputDirs.has(resolve(dir))))) return "output folder not chosen by the user";
@@ -421,10 +428,10 @@ function registerIpc() {
     const deviceChanged = patch.device !== undefined && patch.device !== prev.device;
     if (deviceChanged) engine.setOptions({ preferCpu: settings.device === "cpu" });
     const notRunning = engine.status.state === "no-root" || engine.status.state === "stopped";
-    if (settings.projectsRoot && notRunning) {
-      engine.start(settings.projectsRoot);
+    if (settings.projectsRoot && (notRunning || (rootChanged && engine.status.state === "failed"))) {
+      void engine.switchTo(settings.projectsRoot);
     } else if ((rootChanged || deviceChanged) && settings.projectsRoot) {
-      void engine.stop().then(() => engine.start(settings.projectsRoot!));
+      void engine.switchTo(settings.projectsRoot);
     }
     return settings;
   });

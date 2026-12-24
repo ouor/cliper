@@ -126,15 +126,26 @@ const projectJobsRunning = () => Object.values(useJobs.getState().jobs).some((j)
 
 /** Restart the engine now, or as soon as no project job is running (restarting would stop them). */
 async function restartWhenIdle() {
-  if (!projectJobsRunning()) return restartNow();
-  useAddon.setState({ phase: "restart_wait" });
+  if (projectJobsRunning()) useAddon.setState({ phase: "restart_wait" });
   restartUnsub?.();
-  restartUnsub = useJobs.subscribe(() => {
-    if (projectJobsRunning()) return;
-    restartUnsub?.();
-    restartUnsub = null;
-    void restartNow();
-  });
+  // between two steps (소리 받기 → 곡 찾기, the queue's next step) nothing runs for a moment:
+  // restart only after it stayed quiet
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const check = () => {
+    clearTimeout(timer);
+    if (!projectJobsRunning()) timer = setTimeout(() => void restartNow(), 4000);
+  };
+  const unsub = useJobs.subscribe(check);
+  check();
+  restartUnsub = () => {
+    clearTimeout(timer);
+    unsub();
+  };
+}
+
+/** The engine stopped while it was installing: the install is over, not "in progress". */
+export function addonEngineLost() {
+  if (running(useAddon.getState().phase)) useAddon.setState({ phase: "failed", jobId: null, errorCode: "ENGINE_DOWN", error: "처리 엔진이 다시 시작되어 설치가 멈췄어요" });
 }
 
 export async function restartNow() {

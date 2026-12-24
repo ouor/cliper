@@ -1,5 +1,5 @@
-import { onEngineReady, wireAddon } from "./state/addon";
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { addonEngineLost, onEngineReady, wireAddon } from "./state/addon";
+import { Component, lazy, Suspense, useEffect, useRef, type ReactNode } from "react";
 import { AlertTriangle, RotateCw } from "lucide-react";
 import type { SystemInfo } from "@ipc/generated/SystemInfo";
 import { PROTOCOL_VERSION } from "@ipc/protocol";
@@ -21,6 +21,7 @@ async function showSystemWarnings(sys: SystemInfo | null) {
   toast(`설정 파일 일부를 읽지 못해 따로 옮겨 두고 기본값으로 시작했어요. 작업 파일은 그대로예요.\n${fresh.join("\n")}`, { kind: "warn", ttl: 15000 });
 }
 import { onNotification } from "./lib/rpc";
+import { wireAnalysis } from "./lib/pipeline";
 import { comboFromEvent, keysFor } from "./lib/keys";
 import { DialogHost, isTyping, Toasts } from "./components/common";
 import { StatusBar } from "./components/StatusBar";
@@ -34,6 +35,36 @@ import { CookiesDialog } from "./screens/CookiesDialog";
 import { player } from "./audio/player";
 
 let booted = false;
+let crashed = false;
+
+/** A rendering error leaves a message and a way out instead of an empty window. */
+export class CrashScreen extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state = { error: null as Error | null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  componentDidCatch() {
+    crashed = true;
+  }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="app">
+        <div className="engine-banner failed">
+          <AlertTriangle size={16} />
+          <span className="grow">화면을 그리다 문제가 생겼어요. 저장된 작업은 그대로예요.</span>
+          <details>
+            <summary>자세히</summary>
+            <pre className="detail">{this.state.error.stack ?? String(this.state.error)}</pre>
+          </details>
+          <button className="btn sm subtle" onClick={() => location.reload()}>
+            <RotateCw size={14} /> 화면 다시 불러오기
+          </button>
+        </div>
+      </div>
+    );
+  }
+}
 
 async function boot() {
   if (booted) return;
@@ -49,6 +80,7 @@ async function boot() {
   wireVideo();
   wireAutoTopUp();
   wireAddon();
+  wireAnalysis();
   onNotification("project.changed", (p) => applyChanged(p.project));
 
   let wasReady = false;
@@ -68,12 +100,14 @@ async function boot() {
     } else if (wasReady) {
       // any way out of "ready" (crash, user restart, root/device change) ends the running jobs
       markEngineLost();
+      addonEngineLost();
     }
   };
   window.cliper.onEngineStatus(onStatus);
   onStatus(await window.cliper.engineStatus());
 
   window.cliper.onCloseRequest(async () => {
+    if (crashed) return window.cliper.answerClose("stop"); // no dialog can be shown any more
     const n = Object.values(useJobs.getState().jobs).filter((j) => j.status === "running").length + useJobs.getState().waiting.length;
     const r = await ask({
       title: `처리 중인 작업 ${n || ""}개가 있어요`.replace("  ", " "),
@@ -102,6 +136,11 @@ function EngineBanner() {
             <summary>자세히</summary>
             <pre className="detail">{engine.detail}</pre>
           </details>
+        )}
+        {engine.state === "failed" && engine.failCode?.startsWith("ROOT_") && (
+          <button className="btn sm subtle" onClick={() => openSettings("general")}>
+            작업 폴더 바꾸기
+          </button>
         )}
         {engine.state === "failed" && (
           <button className="btn sm subtle" onClick={() => void window.cliper.restartEngine()}>

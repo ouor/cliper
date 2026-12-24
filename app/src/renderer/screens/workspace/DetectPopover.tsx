@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { RefreshCw } from "lucide-react";
 import type { Project } from "@ipc/generated/Project";
+import type { Song } from "@ipc/generated/Song";
 import { call } from "@/lib/rpc";
 import { SENSITIVITY_LABEL, sensitivityFromParams, sensitivityParams } from "@/lib/song";
 import { toast, updateSettings, useApp } from "@/state/app";
@@ -8,13 +9,19 @@ import { clearHistory, editSongs, getProject } from "@/state/projects";
 import { useWs } from "@/state/ws";
 import { friendly } from "@/lib/errors";
 
+/** Did the user move this auto song's edges? (the engine keeps such songs, `is_touched`) */
+function edgesMoved(p: Project, s: Song): boolean {
+  const same = (d: [number, number]) => Math.abs(d[0] - s.start) < 1e-3 && Math.abs(d[1] - s.end) < 1e-3;
+  return s.detected ? !same(s.detected) : !!p.detection && !p.detection.segments.some(same);
+}
+
 export function DetectPopover({ p }: { p: Project }) {
   const settings = useApp((s) => s.settings);
   const [level, setLevel] = useState(sensitivityFromParams(p.detection?.params));
   const [minSec, setMinSec] = useState(p.detection?.params.min_song_sec ?? settings.minSongSec);
   const [busy, setBusy] = useState(false);
   // the engine's "touched" rule (docs/ipc.md): these survive a rerun
-  const kept = p.songs.filter((s) => s.origin === "manual" || s.reviewed || !s.enabled || s.title || s.artist || s.note || s.mutes.length || !s.mute_enabled || s.fade_in !== null || s.fade_out !== null || s.export).length;
+  const kept = p.songs.filter((s) => s.origin === "manual" || s.reviewed || !s.enabled || s.title || s.artist || s.note || s.mutes.length || !s.mute_enabled || s.fade_in !== null || s.fade_out !== null || s.export || edgesMoved(p, s)).length;
 
   const run = async () => {
     setBusy(true);
@@ -60,7 +67,7 @@ export function DetectPopover({ p }: { p: Project }) {
         <input className="input sm" type="number" min={15} max={180} step={5} value={minSec} onChange={(e) => setMinSec(Number(e.target.value) || 45)} style={{ width: 70 }} />
         <span className="faint">초</span>
       </div>
-      <div className="hint">다시 찾기는 몇 초면 끝나요. 확인했거나 직접 고친 곡, 제외한 곡, 영상을 받은 곡{kept ? ` (지금 ${kept}개)` : ""}은 그대로 유지되고, 나머지 자동 곡은 새 기준으로 바뀌어요.</div>
+      <div className="hint">다시 찾기는 몇 초면 끝나요. 확인했거나 직접 고친 곡, 제외한 곡{kept ? ` (지금 ${kept}개)` : ""}은 그대로 유지되고, 나머지 자동 곡은 새 기준으로 바뀌어요.</div>
       <div className="row" style={{ justifyContent: "flex-end", marginTop: 4 }}>
         <button className="btn sm ghost" onClick={() => useWs.setState({ detectOpen: false })}>
           닫기

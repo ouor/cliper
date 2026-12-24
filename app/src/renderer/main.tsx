@@ -2,7 +2,7 @@ import { createRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/base.css";
 import "./styles/app.css";
-import { App } from "./App";
+import { App, CrashScreen } from "./App";
 import { player, usePlayer, WORKLET_URL } from "./audio/player";
 import { useWs } from "./state/ws";
 import { applyChanged, editSongs, refreshList, replaceProject, syncStats, useProjects } from "./state/projects";
@@ -21,7 +21,11 @@ if (import.meta.env.DEV || __CLIPER_QA__) Object.assign((window as unknown as { 
 // A file dropped anywhere except a real drop zone must not make Chromium navigate to it.
 for (const type of ["dragover", "drop"] as const) document.addEventListener(type, (e) => e.preventDefault());
 
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  <CrashScreen>
+    <App />
+  </CrashScreen>,
+);
 
 // CSS tooltips → accessible names / descriptions
 installTipA11y();

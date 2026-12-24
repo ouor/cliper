@@ -31,6 +31,7 @@ export function FirstRun() {
   }, []);
 
   useEffect(() => {
+    setCheck(null); // the last answer was about another folder
     if (!folder) return;
     const t = setTimeout(() => void window.cliper.checkFolder(folder).then(setCheck), 250);
     return () => clearTimeout(t);
@@ -58,9 +59,9 @@ export function FirstRun() {
 
   const next = async () => {
     if (step === 0) {
-      if (!check?.ok) return;
-      await updateSettings({ projectsRoot: folder });
-      setStep(1);
+      const c = await window.cliper.checkFolder(folder);
+      setCheck(c);
+      if (c.ok && (await updateSettings({ projectsRoot: folder }))) setStep(1);
     } else if (step === 1) setStep(2);
     else await updateSettings({ firstRunDone: true });
   };
@@ -137,7 +138,28 @@ export function FirstRun() {
               <Cpu size={18} />
               <div className="grow">
                 <div className="pc-gpu">{gpu ? `${gpu.name}${gpu.vram_mb ? ` · ${Math.round(gpu.vram_mb / 1024)}GB` : ""}` : system ? "NVIDIA 그래픽카드를 찾지 못했어요" : "그래픽카드 확인 중…"}</div>
-                {engine.state !== "ready" ? (
+                {engine.state === "failed" ? (
+                  <div className="banner error" style={{ marginTop: 8 }}>
+                    <AlertTriangle size={15} />
+                    <div className="grow">
+                      <div>{engine.reason ?? "처리 엔진을 시작하지 못했어요."}</div>
+                      {engine.detail && (
+                        <details>
+                          <summary>자세히</summary>
+                          <pre className="detail">{engine.detail}</pre>
+                        </details>
+                      )}
+                    </div>
+                    <div className="actions">
+                      <button className="btn sm subtle" onClick={() => setStep(0)}>
+                        폴더 바꾸기
+                      </button>
+                      <button className="btn sm subtle" onClick={() => void window.cliper.restartEngine()}>
+                        다시 시작
+                      </button>
+                    </div>
+                  </div>
+                ) : engine.state !== "ready" ? (
                   <div className="row faint">
                     <div className="spinner" /> 처리 엔진을 준비하는 중…
                   </div>

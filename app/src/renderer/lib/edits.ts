@@ -59,6 +59,11 @@ export async function setEdge(pid: string, songId: string, edge: "start" | "end"
   if (!p || !s) return;
   const dur = p.audio?.duration ?? p.source?.duration ?? Infinity;
   let v = Math.max(0, Math.min(dur, t));
+  // the playhead is past the other edge: that isn't an edge of this song
+  if (!opts.typed && (edge === "start" ? v >= s.end : v <= s.start)) {
+    toast(edge === "start" ? "재생 위치가 곡 끝보다 뒤예요. 곡 안으로 옮긴 뒤 다시 해 주세요." : "재생 위치가 곡 시작보다 앞이에요. 곡 안으로 옮긴 뒤 다시 해 주세요.", { kind: "warn" });
+    return;
+  }
   if (edge === "start") v = Math.min(v, s.end - MIN_SONG);
   else v = Math.max(v, s.start + MIN_SONG);
   const before = s.end - s.start;

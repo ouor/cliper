@@ -133,7 +133,19 @@ export class Engine extends EventEmitter {
       });
       return;
     }
-    mkdirSync(projectsRoot, { recursive: true });
+    try {
+      mkdirSync(projectsRoot, { recursive: true });
+    } catch (e) {
+      this.setStatus({
+        state: "failed",
+        projectsRoot,
+        system: null,
+        failCode: "ROOT_UNWRITABLE",
+        reason: `작업 폴더를 열 수 없어요 (${projectsRoot}). 드라이브를 연결한 뒤 [다시 시작]을 누르거나 다른 작업 폴더를 골라 주세요.`,
+        detail: (e as Error).message,
+      });
+      return;
+    }
     const args = ["serve", "--projects", projectsRoot, "--models", this.opts.models];
     if (this.opts.config) args.push("--config", this.opts.config);
     if (this.opts.preferCpu) args.push("--cpu");
@@ -215,7 +227,9 @@ export class Engine extends EventEmitter {
             reason:
               prm.code === "ROOT_LOCKED"
                 ? `다른 Cliper가 이 작업 폴더를 쓰고 있어요 (${root}). 그 창을 닫거나 다른 작업 폴더를 고른 뒤 [다시 시작]을 눌러 주세요.`
-                : `처리 엔진을 시작하지 못했어요 · ${prm.message ?? prm.code ?? ""}`,
+                : prm.code === "ROOT_UNWRITABLE"
+                  ? `작업 폴더에 쓸 수 없어요 (${root}). 폴더 권한을 확인하거나 다른 작업 폴더를 골라 주세요.`
+                  : `처리 엔진을 시작하지 못했어요 · ${prm.message ?? prm.code ?? ""}`,
             detail: `${prm.code ?? ""}: ${prm.message ?? ""}`,
           });
         } else if (msg.method === "engine.ready") {
@@ -277,9 +291,15 @@ export class Engine extends EventEmitter {
     this.crashes = [];
     const root = this.status.projectsRoot;
     if (!root) return;
-    if (this.child) {
-      void this.stop().then(() => this.start(root));
-    } else this.start(root);
+    void this.switchTo(root);
+  }
+
+  private switches = 0;
+  /** Stop, then start on `root`; of several requests in a row only the last one starts. */
+  async switchTo(root: string) {
+    const n = ++this.switches;
+    await this.stop();
+    if (n === this.switches) this.start(root);
   }
 
   call(method: string, params: unknown): Promise<CallResult> {

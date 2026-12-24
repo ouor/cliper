@@ -250,3 +250,10 @@ export function unseparated(p: Pick<Project, "stems">, vs: VideoState | undefine
 export function separatedIn(p: Pick<Project, "stems">, a: number, b: number): Range[] {
   return (p.stems ?? []).filter((sp) => sp.end > a && sp.start < b).map((sp) => [Math.max(a, sp.start), Math.min(b, sp.end)] as Range);
 }
+
+/** What of `rs` isn't covered by `cut`. */
+export function subtract(rs: Range[], cut: Range[]): Range[] {
+  let out = rs;
+  for (const [a, b] of cut) out = out.flatMap(([s, e]): Range[] => (b <= s || a >= e ? [[s, e]] : [[s, a] as Range, [b, e] as Range].filter(([x, y]) => y > x)));
+  return out;
+}

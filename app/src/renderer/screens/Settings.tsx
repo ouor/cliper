@@ -74,8 +74,7 @@ function ApplyToProject() {
       <button
         className="btn sm subtle"
         onClick={async () => {
-          await applyDefaultSettings(route.projectId, { video_height: getProject(route.projectId)?.settings.video_height ?? null });
-          toast("지금 작업에 적용했어요.", { kind: "ok" });
+          if (await applyDefaultSettings(route.projectId, { video_height: getProject(route.projectId)?.settings.video_height ?? null })) toast("지금 작업에 적용했어요.", { kind: "ok" });
         }}
       >
         이 작업에도 적용

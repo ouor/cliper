@@ -10,7 +10,7 @@ import { projectUi, setProjectUi, updateProjectSettings, useProjects } from "@/s
 import { runningJobs, songProgress, startJob, useJobs } from "@/state/jobs";
 import { useWs } from "@/state/ws";
 import { renderDescription, songNumbers, songTitle, unconfirmedMutes, vodLink } from "@/lib/song";
-import { estimate, exportDefaults, len, partsIn, songVideo, type SongVideo } from "@/lib/video";
+import { estimate, exportDefaults, len, partsIn, songVideo, subtract, type SongVideo } from "@/lib/video";
 import { useVideo } from "@/state/video";
 import { editSong } from "@/state/projects";
 import type { Song } from "@ipc/generated/Song";
@@ -31,6 +31,9 @@ const PRESETS: { id: ExportPreset; title: string; sub: string }[] = [
   { id: "audio", title: "오디오만", sub: "WAV · FLAC · MP3 파일로 내보내요." },
   { id: "editor", title: "편집기로 넘기기", sub: "원본 · 결과 · 목소리 · 반주 WAV(같은 길이) + 마커 CSV + Reaper 프로젝트" },
 ];
+
+/** silence has no loudness: the engine sends null */
+const db = (v: number | null) => (typeof v === "number" ? v.toFixed(1) : "–");
 
 const TOKENS = ["{date}", "{yymmdd}", "{platform}", "{vod_id}", "{channel}", "{vod_title}", "{idx}", "{title}", "{artist}", "{start}"];
 
@@ -89,7 +92,7 @@ export function ExportView({ p }: { p: Project }) {
   const nums = useMemo(() => songNumbers(p), [p]);
   const local = p.source?.platform === "local";
   const hasVideoTrack = !local || p.source?.variants.some((v) => v.width > 0);
-  const [preset, setPreset] = useState<ExportPreset>(settings.exportPreset);
+  const [preset, setPreset] = useState<ExportPreset>(!hasVideoTrack && settings.exportPreset !== "editor" ? "audio" : settings.exportPreset);
   const [format, setFormat] = useState<"wav" | "flac" | "mp3">(settings.audioFormat);
   const [refVideo, setRefVideo] = useState(false);
   const [alsoRender, setAlsoRender] = useState(false);
@@ -125,7 +128,7 @@ export function ExportView({ p }: { p: Project }) {
       setResults(r);
       const first = r.exports[0]?.result.path ?? r.stems[0]?.stems.dir;
       const nFail = r.failed?.length ?? 0;
-      toast(`${r.exports.length || r.stems.length}곡 내보내기를 마쳤어요${nFail ? ` · ${nFail}곡은 영상을 받지 못해 내보내지 못했어요` : ""}. 원본은 그대로예요.`, {
+      toast(`${r.exports.length || r.stems.length}곡 내보내기를 마쳤어요${nFail ? ` · ${nFail}곡은 내보내지 못했어요` : ""}. 원본은 그대로예요.`, {
         kind: nFail ? "warn" : "ok",
         ttl: nFail ? 9000 : undefined,
         action: first ? { label: "폴더 열기", run: () => void window.cliper.showItem(first) } : undefined,
@@ -180,6 +183,9 @@ export function ExportView({ p }: { p: Project }) {
   const estSec = preset === "fast" ? selected.length * 4 : preset === "audio" ? selected.length * 3 : preset === "editor" ? selected.length * 8 : totalDur * 0.15;
   const unconfSongs = selected.filter((s) => s.mute_enabled && unconfirmedMutes(s) > 0);
   const notListened = selected.filter((s) => s.mute_enabled && s.mutes.some((m) => m.confirmed) && !s.listened);
+  // nobody looked for talk there yet (not separated): that is not "no talk"
+  const talkUnknown = (s: Song) => s.mute_enabled && !s.mutes.length && len(subtract([[s.start, s.end]], p.talk_scanned)) > 1;
+  const unscanned = selected.filter(talkUnknown);
   const reexport = selected.filter((s) => s.export);
   const diskShort = free !== null && estBytes > free * 0.95;
 
@@ -196,13 +202,22 @@ export function ExportView({ p }: { p: Project }) {
   };
 
   // the 화질 choice is a project default (project.update_settings); export.run waits for it
-  const qualitySave = useRef<Promise<void>>(Promise.resolve());
+  const qualitySave = useRef<Promise<unknown>>(Promise.resolve());
   const setQuality = (q: ExportQuality) => {
     qualitySave.current = updateProjectSettings(p.id, toSettings(q));
   };
 
+  const starting = useRef(false);
   const start = async () => {
-    if (!selected.length || diskShort) return;
+    if (!selected.length || diskShort || running || starting.current) return;
+    starting.current = true;
+    try {
+      await startExport();
+    } finally {
+      starting.current = false;
+    }
+  };
+  const startExport = async () => {
     await qualitySave.current;
     if (!ui.firstExportHintShown) setProjectUi(p.id, { firstExportHintShown: true });
     void updateSettings({ exportPreset: preset, audioFormat: format });
@@ -324,6 +339,8 @@ export function ExportView({ p }: { p: Project }) {
                     </button>
                   ) : s.mutes.length ? (
                     <span className="tag mute">멘트 {s.mutes.length} ✓</span>
+                  ) : talkUnknown(s) ? (
+                    <span className="faint" data-tip="목소리를 나눈 뒤에 멘트를 찾아요" data-tip-pos="left">멘트 찾기 전</span>
                   ) : (
                     <span className="faint">멘트 없음</span>
                   )}
@@ -465,7 +482,7 @@ export function ExportView({ p }: { p: Project }) {
             <div key={f.song_id} className="check-line err">
               <AlertTriangle size={14} />
               <span className="grow">
-                {String(nums.get(f.song_id) ?? "").padStart(2, "0")} {songTitle(p.songs.find((x) => x.id === f.song_id) ?? ({ title: "" } as Song))}: 영상을 받지 못해 내보내지 못했어요{f.error.code === "VIDEO_MISSING" && (f.error.data as { vod_gone?: boolean } | undefined)?.vod_gone ? " · 다시보기가 사라졌어요" : ""}.
+                {String(nums.get(f.song_id) ?? "").padStart(2, "0")} {songTitle(p.songs.find((x) => x.id === f.song_id) ?? ({ title: "" } as Song))}: 내보내지 못했어요 · {(f.error.data as { vod_gone?: boolean } | undefined)?.vod_gone ? "다시보기가 사라져 모자란 영상을 받을 수 없어요." : friendly(f.error).title}
               </span>
             </div>
           ))}
@@ -480,6 +497,15 @@ export function ExportView({ p }: { p: Project }) {
               </button>
             </div>
           ))}
+          {unscanned.length > 0 && preset !== "archive" && (
+            <div className="check-line warn">
+              <AlertTriangle size={14} />
+              <span className="grow">멘트를 아직 찾지 않은 곡이 {unscanned.length}개 있어요. 지금 내보내면 멘트가 있어도 그대로 들어가요.</span>
+              <button className="btn xs subtle" onClick={() => goConfirm(unscanned[0].id)}>
+                확인하러 가기
+              </button>
+            </div>
+          )}
           {notListened.length > 0 && (
             <div className="check-line">
               <Headphones size={14} />
@@ -567,8 +593,8 @@ export function ExportView({ p }: { p: Project }) {
                   {name}
                 </span>
                 {r?.loudness && (
-                  <span className="faint mono" data-tip={`최대 ${r.loudness.true_peak.toFixed(1)} dBTP · 범위 ${r.loudness.range.toFixed(1)} LU${r.loudness.normalized_to !== null ? `\n${r.loudness.normalized_to} LUFS로 맞춤` : ""}`} data-tip-pos="left">
-                    {r.loudness.integrated.toFixed(1)} LUFS
+                  <span className="faint mono" data-tip={`최대 ${db(r.loudness.true_peak)} dBTP · 범위 ${db(r.loudness.range)} LU${r.loudness.normalized_to !== null ? `\n${r.loudness.normalized_to} LUFS로 맞춤` : ""}`} data-tip-pos="left">
+                    {db(r.loudness.integrated)} LUFS
                   </span>
                 )}
                 <button className="btn xs subtle" onClick={() => void window.cliper.openPath(path)}>

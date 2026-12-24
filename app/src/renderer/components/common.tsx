@@ -21,8 +21,11 @@ export function Modal({ title, icon, children, footer, onClose, width, className
   const titleId = useId();
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null;
-    const first = ref.current?.querySelector<HTMLElement>("[autofocus], input, textarea, select, button.primary, button");
-    first?.focus();
+    // what asked for focus keeps it; else the first field, else the main button (not the header's X)
+    if (!ref.current?.contains(document.activeElement)) {
+      const find = (q: string) => ref.current?.querySelector<HTMLElement>(q);
+      (find("textarea, input:not([type=checkbox]), select") ?? find("button.primary") ?? find("button"))?.focus();
+    }
     return () => prev?.focus?.();
   }, []);
   return (

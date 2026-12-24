@@ -70,6 +70,7 @@ class Player {
   private repRate = 1;
   // stream
   private streamProject: string | null = null;
+  private streamRev = "";
   private streamDuration = 0;
   private sent = new Set<number>();
   private inflight = new Map<number, AbortController>();
@@ -209,15 +210,17 @@ class Player {
 
   // ── sources ──
 
-  async useStream(projectId: string, duration: number) {
+  /** `rev` names the audio itself: another track or a new download starts a new stream. */
+  async useStream(projectId: string, duration: number, rev = "") {
     await this.init();
-    if (this.streamProject === projectId && usePlayer.getState().source === "stream") return;
+    if (this.streamProject === projectId && this.streamRev === rev && usePlayer.getState().source === "stream") return;
     this.fallbackProject = null;
     this.stopStems();
     for (const c of this.inflight.values()) c.abort();
     this.inflight.clear();
     this.sent.clear();
     this.streamProject = projectId;
+    this.streamRev = rev;
     this.streamDuration = duration;
     this.post({ type: "stream:init", chunkSec: CHUNK, duration });
     this.stemsRange = null;
@@ -257,7 +260,7 @@ class Player {
     call("audio.window", { id: pid, start, duration })
       .then(async (w) => {
         if (ac.signal.aborted || this.streamProject !== pid) return;
-        const r = await fetch(mediaUrl(pid, w.file), { signal: ac.signal });
+        const r = await fetch(mediaUrl(pid, w.file), { signal: ac.signal, cache: "no-store" });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const buf = await r.arrayBuffer();
         if (this.streamProject !== pid) return;
