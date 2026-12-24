@@ -38,6 +38,7 @@ fn song(start: f64, end: f64) -> Song {
         export: None,
         video_wanted: false,
         listened: false,
+        detected: None,
         extra: Default::default(),
     }
 }
@@ -444,7 +445,7 @@ async fn ipc_dispatch_shapes() {
 #[tokio::test]
 async fn queue_reports_failures_and_cancels() {
     let (eng, _rx, root) = engine("queue");
-    let added = eng.queue_add(vec!["definitely not a vod".into(), "also not".into()], crate::queue::QueueThrough::Detect);
+    let added = eng.queue_add(vec!["definitely not a vod".into(), "also not".into()], crate::queue::QueueThrough::Detect, None, None);
     assert_eq!(added.len(), 2);
     eng.queue_cancel(&added[1].id);
     for _ in 0..100 {
@@ -830,5 +831,104 @@ async fn refetching_cleaned_audio_keeps_the_detection() {
     // an ordinary re-fetch (audio not dropped) still starts over
     eng.wait_job(&eng.job_fetch_audio(&id).unwrap()).await.unwrap();
     assert!(eng.get(&id).unwrap().detection.is_none() && !eng.store.path(&id, "probs.bin").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn the_queue_survives_a_restart() {
+    // JB-11: what was waiting or running goes on after an engine restart
+    let (eng, _rx, root) = engine("queue-restart");
+    eng.queue_resume();
+    eng.queue.lk().push(crate::queue::QueueEntry {
+        id: "q1".into(),
+        input: "not a vod".into(),
+        through: crate::queue::QueueThrough::Detect,
+        status: crate::queue::QueueStatus::Running,
+        project_id: None,
+        step: Some("audio.fetch".into()),
+        job_id: Some("j".into()),
+        error: None,
+        added_at: String::new(),
+        finished_at: None,
+        settings: Some(json!({ "margin_before": 3.0 })),
+        params: None,
+    });
+    eng.queue_cancel("nope");
+    eng.queue_clear(); // writes the file, keeps the running entry
+    let (tx, _rx2) = tokio::sync::mpsc::unbounded_channel();
+    let again = Engine::new(EngineConfig { projects_root: root.clone(), models_dir: root.join("models"), prefer_cpu: true, keep_awake: Some(false), prefs_path: None }, tx);
+    assert!(again.queue().is_empty(), "not before queue_resume");
+    again.queue_resume();
+    let q = again.queue();
+    assert_eq!((q.len(), q[0].job_id.clone(), q[0].settings.is_some()), (1, None, true));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn moved_edges_survive_a_new_detection() {
+    // JA-01: only the edges were changed, nothing else
+    let mut p = Project::new("t", "x");
+    let run = |p: &mut Project, segs: Vec<(f64, f64)>| {
+        let a = detect::Analysis { segments: segs.clone(), ..Default::default() };
+        p.apply_detection(&a, Detection { probs_file: String::new(), params: Params::default(), segments: segs, candidates: vec![], device: runtime::Device::Cpu });
+    };
+    run(&mut p, vec![(10.0, 100.0), (200.0, 300.0)]);
+    p.songs[0].start = 15.0;
+    run(&mut p, vec![(12.0, 101.0), (205.0, 301.0)]);
+    let got: Vec<_> = p.songs.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(got, vec![(15.0, 100.0), (205.0, 301.0)]);
+    // a project from before `detected` was recorded
+    p.songs.iter_mut().for_each(|s| s.detected = None);
+    p.songs[1].end = 290.0;
+    run(&mut p, vec![(12.0, 101.0), (206.0, 302.0)]);
+    let got: Vec<_> = p.songs.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(got, vec![(15.0, 100.0), (205.0, 290.0)]);
+}
+
+#[tokio::test]
+async fn deleting_keeps_exports_and_copies_stay_apart() {
+    let (eng, _rx, root) = engine("delete");
+    let p = project_with_songs(&eng).await;
+    // D-01: a copy of an old-schema project under another folder name
+    let (a, b) = (root.join("t1"), root.join("t1_old"));
+    std::fs::create_dir_all(&b).unwrap();
+    let mut v: Value = serde_json::from_slice(&std::fs::read(a.join("project.json")).unwrap()).unwrap();
+    v["schema"] = json!("cliper/project@2");
+    v["songs"] = json!([]);
+    std::fs::write(b.join("project.json"), v.to_string()).unwrap();
+    let ids: std::collections::BTreeSet<String> = eng.store.list().into_iter().map(|p| p.id).collect();
+    assert_eq!(ids, ["t1".to_string(), "t1_old".to_string()].into());
+    assert_eq!(eng.get("t1").unwrap().songs.len(), p.songs.len(), "the original is untouched");
+    // JB-1: exported files stay
+    std::fs::create_dir_all(a.join("exports")).unwrap();
+    std::fs::write(a.join("exports/song.mp4"), b"x").unwrap();
+    std::fs::write(a.join("audio.aac"), b"x").unwrap();
+    eng.delete("t1").await.unwrap();
+    assert!(a.join("exports/song.mp4").is_file() && !a.join("audio.aac").exists() && !eng.store.exists("t1"));
+    eng.delete("t1_old").await.unwrap();
+    assert!(!b.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn unsafe_paths_are_ignored() {
+    for (p, ok) in [("stems/a", true), ("audio.aac", true), ("../x", false), ("stems/../../x", false), ("C:/x", false), ("C:x", false), ("/x", false), ("", false)] {
+        assert_eq!(project::store::is_inside(p), ok, "{p}");
+    }
+}
+
+#[test]
+fn cookies_of_two_platforms_are_kept_and_sent_apart() {
+    let root = temp_root("cookies2");
+    let map = |k: &str| Some(BTreeMap::from([(k.to_string(), "v".to_string())]));
+    let mut jar = CookieJar::load(&root);
+    jar.set(map("NID_AUT")).unwrap();
+    jar.set(map("AuthTicket")).unwrap();
+    let all = jar.get().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(crate::cookies::for_platform(&all, "soop").keys().collect::<Vec<_>>(), vec!["AuthTicket"]);
+    assert_eq!(crate::cookies::for_platform(&all, "chzzk").keys().collect::<Vec<_>>(), vec!["NID_AUT"]);
+    jar.set(None).unwrap();
+    assert!(CookieJar::load(&root).get().is_none());
     let _ = std::fs::remove_dir_all(root);
 }

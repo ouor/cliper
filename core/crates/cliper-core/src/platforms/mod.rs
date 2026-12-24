@@ -20,6 +20,8 @@ pub fn detect(video: &str) -> Result<(Platform, String), ResolveError> {
 
 pub async fn resolve(video: &str, cookies: Option<&BTreeMap<String, String>>) -> Result<Source, ResolveError> {
     let (platform, id) = detect(video)?;
+    let own = cookies.map(|c| crate::cookies::for_platform(c, platform.as_str())).filter(|c| !c.is_empty());
+    let cookies = own.as_ref();
     match platform {
         Platform::Chzzk => chzzk::resolve(&id, cookies).await,
         Platform::Soop => soop::resolve(&id, cookies).await,

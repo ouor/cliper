@@ -93,10 +93,16 @@ pub fn orphans(dir: &std::path::Path, p: &Project, views: &[crate::video::store:
             let n = e.file_name().to_string_lossy().into_owned();
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
-                if n != "exports" {
+                // left by a killed export; a running one can be long
+                let stale = |a: std::time::Duration| a >= min_age * 24;
+                if n.starts_with("export_") && d.ends_with("cache") {
+                    if e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(stale) {
+                        out.push((e.path(), dir_size(&e.path())));
+                    }
+                } else if n != "exports" {
                     stack.push(e.path());
                 }
-            } else if (n.ends_with(".part") || n.ends_with(".tmp")) && old(&e) {
+            } else if (n.ends_with(".part") || n.ends_with(".tmp") || n.starts_with("audio.part.") || n.ends_with(".ffconcat")) && old(&e) {
                 out.push((e.path(), e.metadata().map(|m| m.len()).unwrap_or(0)));
             }
         }
@@ -198,6 +204,7 @@ mod tests {
             export: None,
             video_wanted: false,
             listened: false,
+            detected: None,
             extra: Default::default(),
         }
     }

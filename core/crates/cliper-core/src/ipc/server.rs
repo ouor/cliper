@@ -246,6 +246,9 @@ struct QueueAddArg {
     inputs: Vec<String>,
     #[serde(default)]
     through: crate::queue::QueueThrough,
+    /// partial `Settings` for the projects this creates
+    settings: Option<Value>,
+    params: Option<Params>,
 }
 #[derive(Deserialize)]
 struct QueueIdArg {
@@ -412,7 +415,7 @@ pub async fn dispatch(eng: &Arc<Engine>, method: &str, params: Value) -> Result<
         }
         "queue.add" => {
             let a: QueueAddArg = p(&params)?;
-            to_json(eng.queue_add(a.inputs, a.through))
+            to_json(eng.queue_add(a.inputs, a.through, a.settings, a.params))
         }
         "queue.list" => to_json(eng.queue()),
         "queue.cancel" => Ok(json!(eng.queue_cancel(&p::<QueueIdArg>(&params)?.entry_id))),
@@ -464,6 +467,7 @@ pub async fn serve(cfg: EngineConfig) -> anyhow::Result<()> {
     let ready = json!({ "jsonrpc": "2.0", "method": "engine.ready",
         "params": { "protocol": PROTOCOL_VERSION, "min_client_protocol": MIN_CLIENT_PROTOCOL, "system": eng.system_info() } });
     let _ = out_tx.send(ready.to_string());
+    eng.queue_resume();
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {

@@ -401,7 +401,7 @@ folder's `locations.json` (filled once from the old `engine.json`):
 - `ProjectSummary.dir` is each project's absolute folder: resolve media paths
   against it (not `projects root + id`). Everything inside a project stays
   relative, so these projects work exactly like local ones (video, stems,
-  exports into their own `exports/`), and `project.delete` deletes their folder.
+  exports into their own `exports/`), and `project.delete` deletes their folder (a non-empty `exports/` stays).
 
 ## Replay check (S-E9)
 
@@ -495,7 +495,7 @@ See `protocol.ts` for exact shapes.
 | `addon.install_cuda` | job | `{zip?}` project `_system`. With `zip` (a local copy of the add-on zip, e.g. downloaded by hand) it verifies and unpacks that file (stages `addon.verify` → `addon.extract`); otherwise it downloads the CUDA runtime add-on (≈ 1 GB, pinned SHA-256, resumes dropped connections) from the v0.1.0 release and unpacks it to `%LOCALAPPDATA%\Cliper\addons\cuda-v1`. Progress stages `addon.download` (bytes) → `addon.extract`. Result `{dir, restart_required: true}`: restart the engine, then `system.probe_gpu`. Errors: `NETWORK`, `ADDON` (checksum / archive) |
 | `addon.remove_cuda` | request | delete the installed add-on (effective at the next start) |
 | `system.probe_gpu` | request | starts the CUDA provider now (loads the detection model, a few s) → `SystemInfo` with `gpu.cuda_ok` known |
-| `system.set_cookies` | request | `{cookies: {NID_AUT, NID_SES, …} \| null}` for private/membership VODs → `CookieStatus`. Stored encrypted for the Windows user (DPAPI); survive restarts |
+| `system.set_cookies` | request | `{cookies: {NID_AUT, NID_SES, …} \| null}` for private/membership VODs → `CookieStatus`. Merged per platform: setting chzzk cookies keeps the SOOP ones, and each platform is sent only its own. Stored encrypted for the Windows user (DPAPI); survive restarts |
 | `system.cookies_status` | request | → `CookieStatus` (`set, names, platforms, saved_at, encrypted, valid, checked_at, account`) — values are never returned |
 | `system.check_cookies` | request | asks chzzk whether the cookies are still logged in → `CookieStatus` (`valid`, `account`). SOOP can't be checked (`valid: null`) |
 | `system.set_keep_awake` | request | `{enabled}` keep the PC awake while jobs run (persisted in the `--config` file; `serve --no-keep-awake` overrides) |
@@ -529,7 +529,7 @@ See `protocol.ts` for exact shapes.
 | `export.run` | job | `ExportOptions`: `song_ids?`, `format?` (mp4/wav/flac/mp3), `fetch?` (fetch missing video first), `video_codec?` ("copy" = fast), `export_height?` / `video_bitrate_k?` / `audio_bitrate_k?` (per-run overrides of the settings below), `include_unconfirmed?`, `apply_mutes?` (false = original audio for this run only), `stems?` + `also_render?`, `handles?`, `reference_video?`, `audio_overrides?` (song id → audio file aligned to the hand-off files' start). Result `{exports, stems, failed}` |
 | `songs.match_setlist` | request | `{text, tolerance?=150, apply?, overwrite?}` → `SetlistMatch` |
 | `project.export_metadata` | request | `{format: csv/json/chapters/timestamps, include_disabled?, path?}` → `{text, path}` |
-| `queue.add` / `list` / `cancel` / `clear` | request | batch of inputs; `through`: `detect` (default) or `clips` (= video at priority `batch` + stems); progress via `queue.changed` + the entry's `job_id` |
+| `queue.add` / `list` / `cancel` / `clear` | request | batch of inputs; `add` = `{inputs, through?, settings?, params?}`: `through` is `detect` (default) or `clips` (= video at priority `batch` + stems), `settings` / `params` are the project settings (partial) and detection params for the projects it creates. Kept in `queue.json` in the projects folder: waiting and running entries go on after an engine restart; progress via `queue.changed` + the entry's `job_id` |
 | `job.list` / `job.cancel` | request | |
 | `engine.shutdown` | request | |
 
@@ -601,10 +601,13 @@ Video requests resume by themselves (segments on disk are kept; a segment
 being downloaded starts over); the app-wide pause is remembered. Jobs don't
 survive the engine: `audio.fetch` restarts from scratch (about a minute for
 4 h; it downloads to a `.part` file, so the previous audio stays valid until
-the new one is complete, and it drops `probs.bin` so the next `detect.run`
-re-tags); `stems.ensure` / `clips.fetch` redo only what isn't separated;
+the new one is complete, and it drops `probs.bin` once it succeeds so the next
+`detect.run` re-tags); `stems.ensure` / `clips.fetch` redo only what isn't separated;
 `export.run` redoes the songs it is asked for (finished ones have
 `song.export`). So re-issuing the same requests resumes the work.
+
+`Song.detected: [start, end]` (optional) is where detection put an `auto` song;
+once `start`/`end` differ from it, a later `detect.run` keeps the song.
 
 ## Errors
 
@@ -626,11 +629,15 @@ the engine code; some errors add details next to it:
 | `UNRECOGNIZED_INPUT` | not a chzzk/SOOP VOD reference |
 | `VOD_NOT_FOUND` | deleted/unknown VOD (creating a project) |
 | `VOD_GONE` | the replay is gone: only video already downloaded can be used |
-| `VIDEO_MISSING` | no video for a range: `data.ranges` always; export adds `data.songs [{song_id, ranges}]` and `data.vod_gone` — offer [받고 내보내기] (`fetch: true`) or, if `vod_gone`, [받은 범위에 맞추기] |
+| `VIDEO_MISSING` | no video for a range: `data.ranges` always; export adds `data.songs [{song_id, ranges}]` and `data.vod_gone` — offer [받고 내보내기] (`fetch: true`) or, if `vod_gone`, [받은 범위에 맞추기]. When the download failed, `data.cause {code, message}` says why |
 | `NO_SPACE` | `data.need`, `data.free` bytes — offer [정리하기] |
 | `PINNED` | the project is kept (📌) — unpin first or confirm (`force`) |
 | `AUTH_REQUIRED` | needs login cookies → `system.set_cookies` |
 | `NETWORK` | retry |
+| `PLATFORM` | the platform answered with an error (5xx, rate limit) — retry later |
+| `VOD_CHANGED` | the platform re-encoded the VOD, so its segments no longer match the fetched audio (also in `vod.code`): run `audio.fetch` again — songs and mutes are kept, downloaded video is dropped |
+| `FILE_MISSING` / `FILE_NO_AUDIO` | a local recording that isn't there / has no readable audio |
+| `ROOT_UNWRITABLE` | (`engine.failed`) the projects folder `data.root` can't be written |
 | `CDN_TRUNCATED` | the CDN holds a broken copy; lower rendition or retry later |
 | `FORMAT` | unexpected stream/playlist |
 | `FFMPEG_MISSING` / `FFMPEG_FAILED` | install/bundle ffmpeg; show stderr tail |

@@ -171,6 +171,34 @@ pub(crate) async fn write_atomic_blocking(path: PathBuf, bytes: Vec<u8>) -> std:
 }
 
 impl Engine {
+    /// Is video being fetched, or waiting to be (not while paused)?
+    pub(crate) fn video_pending(&self) -> bool {
+        let paused = self.video.paused.load(Ordering::Relaxed);
+        self.video.st.lk().projects.values().any(|ps| !ps.fetching.is_empty() || (!ps.vod_gone && ps.idx.requests.iter().any(|r| r.force || !paused)))
+    }
+
+    /// Forget every fetched segment (their numbers mean something else now).
+    pub(crate) fn drop_segments(&self, pid: &str) -> ApiResult<()> {
+        self.drop_views(pid);
+        let dir = self.with_ps(pid, |ps| {
+            for (_, (_, t)) in ps.fetching.iter() {
+                t.cancel();
+            }
+            ps.idx.requests.clear();
+            ps.idx.failed.clear();
+            ps.idx.legacy.clear();
+            ps.idx.probes.clear();
+            ps.idx.align.clear();
+            ps.idx_dirty = true;
+            ps.dir.clone()
+        })?;
+        self.save_index(pid);
+        for n in store::raw_folders(&dir) {
+            std::fs::remove_dir_all(store::variant_dir(&dir, n))?;
+        }
+        Ok(())
+    }
+
     // ── state ───────────────────────────────────────────────────────────
 
     fn new_pstate(&self, p: &Project) -> ApiResult<PState> {
@@ -499,6 +527,12 @@ impl Engine {
                 .collect())
         })??;
         self.save_index(pid);
+        // the user says "now": don't sit out the offline wait (B-6)
+        self.resolve_fail.lk().remove(pid);
+        if let Some(o) = self.video.st.lk().offline.as_mut() {
+            o.until = Instant::now();
+            o.step = 0;
+        }
         self.video.wake.notify_one();
         if orphan.is_empty() {
             return Ok(None);
@@ -539,7 +573,8 @@ impl Engine {
                 tracing::info!("resuming {} video request(s) of {id}", idx.requests.len());
                 let _ = self.with_ps(&id, |_| ());
             }
-            if !idx.pending_process.is_empty() {
+            if !idx.pending_process.is_empty() || !idx.processing.is_empty() {
+                let _ = self.with_ps(&id, |ps| ps.idx.pending_process = crate::ranges::union(&ps.idx.pending_process, &std::mem::take(&mut ps.idx.processing)));
                 // separation that was waiting when the engine stopped (R-14)
                 self.kick_process(&id);
             }
@@ -683,6 +718,16 @@ impl Engine {
                 continue $l;
             }};
         }
+        // a full disk won't get better by downloading the segment again (B-13)
+        macro_rules! io_retry {
+            ($l:lifetime, $e:expr) => {{
+                let e = $e;
+                if super::io_code(&e) == "NO_SPACE" {
+                    return Err(failed("NO_SPACE", e.to_string()));
+                }
+                net_retry!($l, failed("IO", e.to_string()))
+            }};
+        }
         'outer: loop {
             if cancel.is_cancelled() {
                 return Err(SegErr::Cancelled);
@@ -690,7 +735,7 @@ impl Engine {
             let src = match self.source(&p).await {
                 Ok(s) => s,
                 Err(e) if e.code == "VOD_NOT_FOUND" => return Err(SegErr::VodGone(e.message)),
-                Err(e) if e.code == "AUTH_REQUIRED" || e.code == "FORMAT" => return Err(failed(&e.code, e.message)),
+                Err(e) if matches!(e.code.as_str(), "AUTH_REQUIRED" | "FORMAT" | "VOD_CHANGED" | "PLATFORM") => return Err(failed(&e.code, e.message)),
                 // resolving retried by itself (and the failure is reused briefly)
                 Err(e) if e.code == "NETWORK" => return Err(SegErr::Offline(e.message)),
                 Err(e) => net_retry!('outer, failed(&e.code, e.message)),
@@ -736,7 +781,7 @@ impl Engine {
                 }
                 let vdir = store::variant_dir(dir, folder);
                 if let Err(e) = tokio::fs::create_dir_all(&vdir).await {
-                    net_retry!('outer, failed("IO", e.to_string()));
+                    io_retry!('outer, e);
                 }
                 // the init segment: once per rendition (several segment
                 // downloads of a new rendition start together)
@@ -745,9 +790,12 @@ impl Engine {
                 if container == Container::Fmp4 && !store::init_path(dir, folder).is_file() {
                     let Some(u) = &pl.init_url else { return Err(failed("FORMAT", "rendition has no init segment".into())) };
                     match src.http.get_bytes(u).await {
+                        Ok(b) if !b.windows(4).any(|w| w == b"moov") => {
+                            net_retry!('outer, failed("FORMAT", "the init segment is damaged".into()))
+                        }
                         Ok(b) => {
                             if let Err(e) = write_atomic_blocking(store::init_path(dir, folder), b).await {
-                                net_retry!('outer, failed("IO", e.to_string()));
+                                io_retry!('outer, e);
                             }
                         }
                         Err(e) if is_offline(&e) => net_retry!('outer, SegErr::Offline(e.to_string())),
@@ -779,7 +827,7 @@ impl Engine {
                         }
                         let n = bytes.len() as u64;
                         if let Err(e) = write_atomic_blocking(store::segment_path(dir, folder, i, container), bytes).await {
-                            net_retry!('outer, failed("IO", e.to_string()));
+                            io_retry!('outer, e);
                         }
                         return Ok((folder, n));
                     }
@@ -790,6 +838,11 @@ impl Engine {
                             refreshed = true;
                             self.drop_source_cache(pid).await;
                             continue 'outer;
+                        }
+                        // connected, but this segment keeps breaking off: it fails
+                        // like any other, so the request can end (B-5)
+                        if matches!(&e, crate::http::NetError::ShortRead { .. }) || matches!(&e, crate::http::NetError::Request(r) if r.is_body() || r.is_decode()) {
+                            net_retry!('outer, failed("NETWORK", e.to_string()));
                         }
                         if is_offline(&e) {
                             net_retry!('outer, SegErr::Offline(e.to_string()));
@@ -823,9 +876,11 @@ impl Engine {
                         }
                     }
                 }
+                // the other downloads of the same outage report too: one step per wait
+                Err(SegErr::Offline(_)) if st.offline.as_ref().is_some_and(|o| Instant::now() < o.until) => {}
                 Err(SegErr::Offline(msg)) => {
                     let step = st.offline.as_ref().map(|o| o.step + 1).unwrap_or(0);
-                    let wait = Duration::from_secs((5u64 << step.min(6)).min(300));
+                    let wait = Duration::from_secs((5u64 << step.min(6)).min(60));
                     if st.offline.is_none() {
                         tracing::warn!("network down ({msg}); video downloads wait and retry");
                     }
@@ -863,6 +918,17 @@ impl Engine {
                     }
                     Err(SegErr::Failed { code, message }) => {
                         tracing::warn!("{pid}: segment {i} failed: {code}: {message}");
+                        // nothing else can succeed either: end the requests with
+                        // the reason instead of failing segment by segment
+                        if matches!(code.as_str(), "NO_SPACE" | "AUTH_REQUIRED" | "VOD_CHANGED") {
+                            for (_, (_, t)) in ps.fetching.iter() {
+                                t.cancel();
+                            }
+                            for r in std::mem::take(&mut ps.idx.requests) {
+                                let failed = ps.tl.as_ref().map(|t| t.ranges_of(ps.needed(&r))).unwrap_or_default();
+                                done.push((r, false, failed, Some(code.clone())));
+                            }
+                        }
                         let at = project::now();
                         ps.idx.failed.insert(i, SegFailure { code, message, attempts: SEGMENT_RETRIES + 1, at });
                         ps.idx_dirty = true;
@@ -946,10 +1012,10 @@ impl Engine {
             (if ok { VodState::Alive } else { VodState::Gone }, (!ok).then(|| "NOT_FOUND".to_string()))
         } else {
             match self.resolve_fresh(&p.input).await {
-                Ok(src) => {
-                    self.sources.lock().await.insert(p.id.clone(), (src, Instant::now()));
-                    (VodState::Alive, None)
-                }
+                Ok(src) => match self.adopt_source(&p, src).await {
+                    Ok(_) => (VodState::Alive, None),
+                    Err(e) => (VodState::Alive, Some(e.code)),
+                },
                 Err(e) if e.code == "VOD_NOT_FOUND" => (VodState::Gone, Some(e.code)),
                 Err(e) => (VodState::Unknown, Some(e.code)),
             }
@@ -1445,7 +1511,11 @@ mod tests {
         // nothing starts during the wait
         eng.video_dispatch();
         assert_eq!(eng.video.st.lk().inflight, 0);
-        // the next outage waits longer
+        // another segment failing in the same outage doesn't lengthen the wait
+        eng.segment_done("o1", 0, Err(SegErr::Offline("connection refused".into())));
+        assert!(eng.video_state("o1").unwrap().offline.unwrap().retry_in_sec <= 5.0);
+        // still down after the wait: the next one is longer
+        eng.video.st.lk().offline.as_mut().unwrap().until = Instant::now();
         eng.segment_done("o1", 0, Err(SegErr::Offline("connection refused".into())));
         let off = eng.video_state("o1").unwrap().offline.unwrap();
         assert!(off.retry_in_sec > 5.0 && off.retry_in_sec <= 10.0, "{}", off.retry_in_sec);

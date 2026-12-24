@@ -162,6 +162,9 @@ impl Store {
             _ => e.into(),
         })?;
         let v: serde_json::Value = serde_json::from_slice(&b)?;
+        if !v.is_object() {
+            return Err(std::io::Error::other("project.json is not a JSON object").into());
+        }
         let ver = super::migrate::version_of(&v);
         let cur = super::migrate::current();
         if ver > cur {
@@ -179,10 +182,11 @@ impl Store {
                 // the original stays next to it, once per old version
                 let bak = path.with_file_name(format!("project.json.bak-@{ver}"));
                 if !bak.exists() {
-                    std::fs::write(&bak, &raw)?;
+                    write_atomic(&bak, &raw)?;
                 }
                 super::migrate::chain(&mut v, ver, &self.dir(id))?;
-                let p: Project = serde_json::from_value(v)?;
+                let mut p: Project = serde_json::from_value(v)?;
+                p.id = id.to_string();
                 tracing::info!("migrated project {id} from @{ver} to {}", super::model::SCHEMA);
                 self.save_raw(&p)?;
                 p
@@ -192,6 +196,10 @@ impl Store {
         } else {
             serde_json::from_value(v)?
         };
+        // the folder names the project: a hand-made copy still carries the
+        // original's id, and saving under that would overwrite the original
+        p.id = id.to_string();
+        drop_unsafe_paths(&mut p);
         if p.uid.is_empty() {
             p.uid = super::model::new_uid();
             self.save_raw(&p)?;
@@ -246,6 +254,9 @@ impl Store {
         out
     }
 
+    /// Delete a project, except what was exported into its own `exports/`.
+    /// `project.json` goes last: if a file is held open, the project stays
+    /// listed and can be deleted again.
     pub fn delete(&self, id: &str) -> Result<(), StoreError> {
         if !Self::valid_id(id) {
             return Err(StoreError::NotFound(id.to_string()));
@@ -254,8 +265,35 @@ impl Store {
         if !d.join("project.json").is_file() {
             return Err(StoreError::NotFound(id.to_string()));
         }
-        std::fs::remove_dir_all(d)?;
+        let exports = d.join("exports");
+        let keep = std::fs::read_dir(&exports).is_ok_and(|mut e| e.next().is_some());
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            if e.file_name() == "project.json" || (keep && e.path() == exports) {
+                continue;
+            }
+            if e.file_type()?.is_dir() { std::fs::remove_dir_all(e.path())? } else { std::fs::remove_file(e.path())? }
+        }
+        std::fs::remove_file(d.join("project.json"))?;
+        if !keep {
+            let _ = std::fs::remove_dir(&d);
+        }
         Ok(())
+    }
+}
+
+/// Is `rel` a path that stays inside the project folder?
+pub fn is_inside(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !rel.is_empty() && p.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+}
+
+/// A project folder can come from someone else: paths pointing out of it would
+/// be read, and deleted by a cleanup.
+fn drop_unsafe_paths(p: &mut Project) {
+    p.stems.retain(|s| is_inside(&s.dir));
+    if p.audio.as_ref().is_some_and(|a| !is_inside(&a.file)) {
+        p.audio = None;
     }
 }
 
@@ -308,19 +346,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    rename_retry(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Rename over `to`, retrying briefly while something else holds it open.
+pub fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut delay = 20u64;
-    for attempt in 0..6 {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 5 => {
+    for _ in 0..5 {
+        match std::fs::rename(from, to) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 std::thread::sleep(std::time::Duration::from_millis(delay));
                 delay *= 2;
             }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
+            r => return r,
         }
     }
-    unreachable!()
+    std::fs::rename(from, to)
 }

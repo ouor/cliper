@@ -280,7 +280,7 @@ async fn run() -> Result<()> {
                 }
             });
             let through = if clips || export { QueueThrough::Clips } else { QueueThrough::Detect };
-            let entries = eng.queue_add(inputs, through);
+            let entries = eng.queue_add(inputs, through, None, None);
             let mut failed = 0;
             for entry in &entries {
                 // wait for this entry
@@ -296,10 +296,13 @@ async fn run() -> Result<()> {
                 if done.status == QueueStatus::Done && export {
                     let pid = done.project_id.clone().unwrap();
                     let opts = ExportOptions { format: Some(format.parse_format()), ..Default::default() };
-                    match eng.job_export(&pid, opts) {
-                        Ok(j) => out["export"] = eng.wait_job(&j).await.unwrap_or_else(|e| serde_json::json!({ "error": e })),
-                        Err(e) => out["export"] = serde_json::json!({ "error": e }),
-                    }
+                    let r = match eng.job_export(&pid, opts) {
+                        Ok(j) => eng.wait_job(&j).await,
+                        Err(e) => Err(e),
+                    };
+                    let bad = r.as_ref().map_or(true, |v| v["failed"].as_array().is_some_and(|a| !a.is_empty()));
+                    failed += bad as i32;
+                    out["export"] = r.unwrap_or_else(|e| serde_json::json!({ "error": e }));
                 }
                 if done.status != QueueStatus::Done {
                     failed += 1;
@@ -399,9 +402,11 @@ async fn run() -> Result<()> {
             use cliper_core::render::MuteSpan;
             let mutes = mute
                 .iter()
-                .filter_map(|s| s.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
-                .map(|(start, end)| MuteSpan { start, end, fade_in: fade, fade_out: fade, gain_db: None })
-                .collect();
+                .map(|s| {
+                    let (a, b) = s.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).ok_or_else(|| anyhow::anyhow!("--mute {s}: use START-END in seconds, e.g. 80-85.5"))?;
+                    Ok(MuteSpan { start: a, end: b, fade_in: fade, fade_out: fade, gain_db: None })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let format = match output.extension().and_then(|e| e.to_str()).unwrap_or("mp4") {
                 "wav" => cliper_core::export::OutputFormat::Wav,
                 "flac" => cliper_core::export::OutputFormat::Flac,

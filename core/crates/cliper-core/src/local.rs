@@ -168,13 +168,13 @@ pub fn source_info(path: &Path) -> Result<SourceInfo, LocalError> {
 }
 
 /// Copy one audio track out (no re-encode) into a Matroska audio file.
-pub fn extract_audio(path: &Path, track: u32, out: &Path) -> Result<(), LocalError> {
+pub fn extract_audio(path: &Path, track: u32, out: &Path, cancel: &tokio_util::sync::CancellationToken) -> Result<(), LocalError> {
     if !path.is_file() {
         return Err(LocalError::Missing(path.to_path_buf()));
     }
     let mut c = ffmpeg::command();
     c.arg("-y").arg("-i").arg(path).args(["-map", &format!("0:a:{track}"), "-vn", "-c:a", "copy"]).arg(out);
-    ffmpeg::run(c)?;
+    ffmpeg::run_cancellable(c, cancel)?;
     Ok(())
 }
 

@@ -11,7 +11,11 @@ pub fn sanitize(s: &str) -> String {
     let cleaned: String = s.chars().map(|c| if FORBIDDEN.contains(c) || c.is_control() { '_' } else { c }).collect();
     // no trailing dots/spaces on Windows, no empty names
     let t = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
-    if t.is_empty() { "_".into() } else { t }
+    // device names (CON, NUL, COM1…) can't be files, whatever the extension
+    let stem = t.split('.').next().unwrap_or_default().trim().to_ascii_uppercase();
+    let device = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+        || ["COM", "LPT"].iter().any(|d| stem.strip_prefix(d).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit()));
+    if t.is_empty() || device { format!("_{t}") } else { t }
 }
 
 fn hms_dash(t: f64) -> String {
@@ -114,6 +118,7 @@ mod tests {
             export: None,
             video_wanted: false,
             listened: false,
+            detected: None,
             extra: Default::default(),
         }
     }

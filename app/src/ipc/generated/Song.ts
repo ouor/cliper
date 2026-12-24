@@ -42,4 +42,9 @@ video_wanted: boolean,
 /**
  * the user listened to this song in review
  */
-listened: boolean, };
+listened: boolean, 
+/**
+ * the range detection gave this song: a different `start`/`end` means the
+ * user moved an edge (None = manual, or from before this was recorded)
+ */
+detected?: [number, number], };

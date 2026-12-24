@@ -84,9 +84,14 @@ pub async fn resolve(video_id: &str, cookies: Option<&BTreeMap<String, String>>)
     let data = body["data"].clone();
     let files = data["files"].as_array().cloned().unwrap_or_default();
     let Some(master_url) = files.first().and_then(|f| s(&f["file"])) else {
-        return Err(ResolveError::NotFound(format!(
-            "SOOP VOD {video_id}: no playable files (deleted, paid, or login-required VOD)."
-        )));
+        let (code, msg) = (data["code"].as_i64(), s(&data["message"]).unwrap_or_default());
+        // -6221: does not exist. Anything else without files (adult, subscriber,
+        // paid, private) may open with a login; it is not "gone".
+        return Err(if code == Some(-6221) {
+            ResolveError::NotFound(format!("SOOP VOD {video_id} does not exist ({msg})"))
+        } else {
+            ResolveError::AuthRequired(format!("SOOP VOD {video_id}: no playable files (login, subscription or payment needed; code {code:?} {msg})"))
+        });
     };
     let mut notes = Vec::new();
     let mut notices = Vec::new();

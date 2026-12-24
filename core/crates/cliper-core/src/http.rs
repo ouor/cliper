@@ -79,7 +79,7 @@ pub enum NetError {
     #[error("HTTP {status} for {url}")]
     Status { status: u16, url: String },
     #[error("request failed: {0}")]
-    Request(#[from] reqwest::Error),
+    Request(reqwest::Error),
     #[error("short read: got {got} of {want} bytes")]
     ShortRead { got: usize, want: usize },
     /// Server answered a Range request with 200 and a partial body (cold-cache
@@ -89,6 +89,16 @@ pub enum NetError {
     /// The CDN holds a truncated copy of the object (smaller than its own boxes claim).
     #[error("CDN copy truncated ({have} of {need} bytes) for {url}")]
     Truncated { have: u64, need: u64, url: String },
+}
+
+impl From<reqwest::Error> for NetError {
+    /// Playback tokens are in the query: keep them out of logs and project.json.
+    fn from(mut e: reqwest::Error) -> Self {
+        if let Some(u) = e.url_mut() {
+            u.set_query(None);
+        }
+        NetError::Request(e)
+    }
 }
 
 impl NetError {

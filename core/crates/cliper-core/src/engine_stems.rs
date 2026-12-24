@@ -173,12 +173,16 @@ impl Engine {
         if rs.is_empty() {
             return;
         }
+        let _ = self.with_ps(pid, |ps| ps.idx.processing = rs.clone());
         let r = self.job_stems(pid, None, Some(rs.clone()));
         if let Err(e) = r {
             tracing::warn!("{pid}: separating fetched video: {e}");
-            if e.code == "BUSY" {
-                let _ = self.with_ps(pid, |ps| ps.idx.pending_process = ranges::union(&ps.idx.pending_process, &rs));
-            }
+            let _ = self.with_ps(pid, |ps| {
+                ps.idx.processing.clear();
+                if e.code == "BUSY" {
+                    ps.idx.pending_process = ranges::union(&ps.idx.pending_process, &rs);
+                }
+            });
         }
         let _ = self.with_ps(pid, |ps| ps.idx_dirty = true);
         self.save_index(pid);
@@ -186,6 +190,13 @@ impl Engine {
 
     /// Called when a `stems.ensure` job ends: start the next queued one.
     pub(crate) fn after_stems_job(self: &Arc<Self>, pid: &str) {
+        if !self.jobs.lk().values().any(|j| j.info.project_id == pid && j.info.kind == "stems.ensure") {
+            let _ = self.with_ps(pid, |ps| {
+                if !std::mem::take(&mut ps.idx.processing).is_empty() {
+                    ps.idx_dirty = true;
+                }
+            });
+        }
         self.kick_process(pid);
     }
 
@@ -193,7 +204,22 @@ impl Engine {
     pub(crate) async fn stems_ensure(self: &Arc<Self>, pid: &str, targets: &[Range], ctx: &JobCtx) -> ApiResult<EnsureResult> {
         let lock = self.stems_lock(pid);
         let _g = lock.lock().await;
-        let p = self.get(pid)?;
+        let mut p = self.get(pid)?;
+        // spans whose files are gone or cut short are separated again (C-5)
+        let dir = self.store.dir(pid);
+        let whole = |s: &StemSpan| {
+            ["orig.wav", "vocals.wav"].iter().all(|f| crate::audio::wav::info(&dir.join(s.file(f))).is_ok_and(|(_, _, frames)| frames >= s.frames))
+        };
+        let broken: Vec<String> = p.stems.iter().filter(|s| !whole(s)).map(|s| s.id.clone()).collect();
+        if !broken.is_empty() {
+            tracing::warn!("{pid}: separated sound is missing or incomplete, separating again: {broken:?}");
+            p = self
+                .mutate(pid, |p| {
+                    p.stems.retain(|s| !broken.contains(&s.id));
+                    Ok(())
+                })
+                .await?;
+        }
         let have = self.video_have(pid)?;
         let mut res = EnsureResult { no_video: ranges::drop_short(ranges::subtract(targets, &have), 0.05), ..Default::default() };
         let done: Vec<Range> = p.stems.iter().map(|s| (s.start, s.end)).collect();
@@ -938,6 +964,7 @@ mod tests {
             export: None,
             video_wanted: false,
             listened: false,
+            detected: None,
             extra: Default::default(),
         };
         s.mutes.push(Mute { id: "k".into(), start: 20.0, end: 22.0, fade_in: 0.1, fade_out: 0.1, origin: Origin::Manual, confirmed: true, gain_db: None });

@@ -46,6 +46,14 @@ fn label(s: &Song) -> String {
 }
 
 fn csv_field(v: &str) -> String {
+    // a title like "=1+1" or "@name" must open as text, not as a formula
+    let guarded;
+    let v = if v.starts_with(['=', '+', '-', '@']) && v.parse::<f64>().is_err() {
+        guarded = format!("'{v}");
+        &guarded
+    } else {
+        v
+    };
     if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.to_string() }
 }
 
@@ -100,7 +108,7 @@ pub fn render(p: &Project, format: ReportFormat, include_disabled: bool) -> Stri
                         "enabled": s.enabled,
                         "reviewed": s.reviewed,
                         "note": s.note,
-                        "mutes_applied": s.mutes.iter().filter(|m| m.confirmed).count(),
+                        "mutes_applied": if s.mute_enabled { s.mutes.iter().filter(|m| m.confirmed).count() } else { 0 },
                         "exported_file": s.export.as_ref().map(|e| e.path.clone()).unwrap_or_default(),
                     })
                 })
@@ -157,6 +165,7 @@ mod tests {
             export: None,
             video_wanted: false,
             listened: false,
+            detected: None,
             extra: Default::default(),
         });
         let c = render(&p, ReportFormat::Chapters, false);

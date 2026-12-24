@@ -319,6 +319,11 @@ pub struct Song {
     /// the user listened to this song in review
     #[serde(default)]
     pub listened: bool,
+    /// the range detection gave this song: a different `start`/`end` means the
+    /// user moved an edge (None = manual, or from before this was recorded)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub detected: Option<(f64, f64)>,
     /// fields written by a newer engine, kept as they are (A-2)
     #[serde(flatten)]
     #[cfg_attr(feature = "ts", ts(skip))]
@@ -421,9 +426,17 @@ impl Project {
     }
 
     /// Does this song carry user work that detection must not throw away?
-    /// (manual, reviewed, titled, noted, muted, disabled, exported)
+    /// (manual, moved edges, reviewed, titled, noted, muted, disabled, exported)
     pub fn is_touched(&self, s: &Song) -> bool {
+        let same = |d: (f64, f64)| (d.0 - s.start).abs() < 1e-3 && (d.1 - s.end).abs() < 1e-3;
+        let moved = match (s.detected, &self.detection) {
+            (Some(d), _) => !same(d),
+            // songs from before `detected` was recorded: compare with the last run
+            (None, Some(d)) => !d.segments.iter().any(|&x| same(x)),
+            (None, None) => false,
+        };
         s.origin == Origin::Manual
+            || moved
             || s.reviewed
             || !s.enabled
             || !s.title.is_empty()
@@ -438,9 +451,11 @@ impl Project {
 
     /// Replace untouched auto songs with fresh detector output, keeping manual
     /// songs and every song the user touched (see [`Project::is_touched`]).
-    pub fn apply_detection(&mut self, a: &Analysis) {
+    /// `d` becomes the project's detection.
+    pub fn apply_detection(&mut self, a: &Analysis, d: Detection) {
         let touched: Vec<bool> = self.songs.iter().map(|s| self.is_touched(s)).collect();
         let keep: Vec<Song> = self.songs.drain(..).zip(touched).filter(|(_, t)| *t).map(|(s, _)| s).collect();
+        self.detection = Some(d);
         let overlaps = |a: (f64, f64), b: (f64, f64)| a.0 < b.1 && b.0 < a.1;
         let mut songs = keep;
         for (k, &seg) in a.segments.iter().enumerate() {
@@ -465,6 +480,7 @@ impl Project {
                 export: None,
                 video_wanted: false,
                 listened: false,
+                detected: Some(seg),
                 extra: Default::default(),
             });
         }

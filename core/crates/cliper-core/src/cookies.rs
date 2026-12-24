@@ -41,6 +41,12 @@ pub struct CookieJar {
     check: Option<(Option<bool>, String, Option<String>)>,
 }
 
+/// The cookies in `c` that belong to `platform`: a login is only ever sent to
+/// the platform it is for.
+pub fn for_platform(c: &BTreeMap<String, String>, platform: &str) -> BTreeMap<String, String> {
+    c.iter().filter(|(k, _)| platform_of(k) == platform).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 fn platform_of(name: &str) -> &'static str {
     if name.starts_with("NID_") { "chzzk" } else { "soop" }
 }
@@ -67,17 +73,26 @@ impl CookieJar {
         self.stored.as_ref().map(|s| s.cookies.clone()).filter(|c| !c.is_empty())
     }
 
+    /// Replace the cookies of the platforms in `cookies` (the other platform's
+    /// stay); None clears everything.
     pub fn set(&mut self, cookies: Option<BTreeMap<String, String>>) -> std::io::Result<()> {
         self.check = None;
         match cookies.filter(|c| !c.is_empty()) {
-            Some(cookies) => {
+            Some(mut cookies) => {
+                let new: std::collections::BTreeSet<&str> = cookies.keys().map(|k| platform_of(k)).collect();
+                let kept: Vec<(String, String)> = self.get().unwrap_or_default().into_iter().filter(|(k, _)| !new.contains(platform_of(k))).collect();
+                cookies.extend(kept);
                 self.stored = Some(Stored { cookies, saved_at: crate::project::now() });
                 self.save()
             }
             None => {
+                for f in ["cookies.dpapi", "cookies.json"] {
+                    match std::fs::remove_file(self.root.join(f)) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                        _ => {}
+                    }
+                }
                 self.stored = None;
-                let _ = std::fs::remove_file(self.root.join("cookies.dpapi"));
-                let _ = std::fs::remove_file(self.root.join("cookies.json"));
                 Ok(())
             }
         }

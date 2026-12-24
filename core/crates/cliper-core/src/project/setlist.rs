@@ -34,11 +34,16 @@ pub struct SetlistMatch {
 }
 
 fn parse_time(tok: &str) -> Option<f64> {
+    // a range ("1:02:03~1:05:10") starts at its first time
+    let tok = tok.split(['~', '-', '–', '—']).next().unwrap_or(tok);
     let parts: Vec<&str> = tok.split(':').collect();
     if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit())) {
         return None;
     }
     let v: Vec<f64> = parts.iter().map(|p| p.parse().unwrap()).collect();
+    if v[1..].iter().any(|&x| x >= 60.0) {
+        return None;
+    }
     Some(match v.len() {
         3 => v[0] * 3600.0 + v[1] * 60.0 + v[2],
         _ => v[0] * 60.0 + v[1],
@@ -62,7 +67,8 @@ pub fn parse(text: &str) -> Vec<SetlistEntry> {
         if line.is_empty() {
             continue;
         }
-        let mut rest = line;
+        let half = line.replace('：', ":");
+        let mut rest = half.as_str();
         // leading list markers: "1.", "01)", "-", "•"
         rest = rest.trim_start_matches(['-', '•', '*', '·']).trim_start();
         let num_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
@@ -72,15 +78,32 @@ pub fn parse(text: &str) -> Vec<SetlistEntry> {
         // timestamp anywhere at the start, optionally in brackets
         let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let tok = rest[..tok_end].trim_matches(['[', ']', '(', ')']);
-        let time = parse_time(tok);
+        let mut time = parse_time(tok);
         if time.is_some() {
-            rest = rest[tok_end..].trim_start().trim_start_matches(['-', '|', '~']).trim_start();
+            rest = rest[tok_end..].trim_start().trim_start_matches(['-', '|', '~', '–', '—']).trim_start();
+            // "1:02:03 ~ 1:05:10 title": the end time isn't part of the title
+            let e = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if parse_time(rest[..e].trim_matches(['[', ']', '(', ')'])).is_some() {
+                rest = rest[e..].trim_start().trim_start_matches(['-', '|', '–', '—']).trim_start();
+            }
+        } else if let Some(b) = rest.rfind(char::is_whitespace) {
+            // "title - artist 1:02:03"
+            time = parse_time(rest[b..].trim().trim_matches(['[', ']', '(', ')']));
+            if time.is_some() {
+                rest = rest[..b].trim_end().trim_end_matches(['-', '|', '–', '—']).trim_end();
+            }
         }
         if rest.is_empty() {
             continue;
         }
         let (title, artist) = split_title(rest);
         out.push(SetlistEntry { line: line.to_string(), time, title, artist, song_id: None, distance: None });
+    }
+    // in a timestamped list, lines before the first time are headings
+    // ("오늘의 세트리스트"), not songs to hand out in order
+    if out.iter().filter(|e| e.time.is_some()).count() * 2 > out.len() {
+        let first = out.iter().position(|e| e.time.is_some()).unwrap_or(0);
+        out.drain(..first);
     }
     out
 }
@@ -172,6 +195,7 @@ mod tests {
             export: None,
             video_wanted: false,
             listened: false,
+            detected: None,
             extra: Default::default(),
         }
     }
@@ -197,5 +221,15 @@ mod tests {
         assert_eq!(p.songs[1].title, "B");
         assert_eq!(p.songs[2].title, "C");
         assert_eq!(p.songs[1].artist, "y");
+    }
+
+    #[test]
+    fn ranges_trailing_times_and_headings() {
+        let e = parse("오늘의 세트리스트\n1:02:03 ~ 1:05:10 밤편지 - 아이유\n1：10：00-1:12:00 Melt\n첫 곡 - 가수 (1:20:00)\n9:75 x");
+        let got: Vec<_> = e.iter().map(|x| (x.time, x.title.as_str(), x.artist.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![(Some(3723.0), "밤편지", "아이유"), (Some(4200.0), "Melt", ""), (Some(4800.0), "첫 곡", "가수"), (None, "9:75 x", "")]
+        );
     }
 }

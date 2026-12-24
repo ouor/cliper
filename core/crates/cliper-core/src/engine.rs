@@ -91,6 +91,7 @@ pub struct ApiError {
     /// INVALID_PARAMS | NOT_FOUND | BUSY | CONFLICT | ADDON | UNRECOGNIZED_INPUT | AUTH_REQUIRED | VOD_NOT_FOUND |
     /// DUPLICATE_PROJECT | VIDEO_BUSY | ROOT_LOCKED | SCHEMA_NEWER |
     /// NETWORK | CDN_TRUNCATED | FORMAT | FFMPEG_MISSING | FFMPEG_FAILED | MODEL_MISSING |
+    /// PLATFORM | VOD_CHANGED | FILE_MISSING | FILE_NO_AUDIO | ROOT_UNWRITABLE |
     /// MODEL | CANCELLED | PRECONDITION | IO | INTERNAL | VIDEO_MISSING | VOD_GONE | NO_SPACE | PINNED
     pub code: String,
     pub message: String,
@@ -127,7 +128,17 @@ macro_rules! api_from {
 fn net_code(e: &crate::http::NetError) -> &'static str {
     match e {
         crate::http::NetError::Truncated { .. } => "CDN_TRUNCATED",
+        // the server answered, so the connection is fine (B-4)
+        crate::http::NetError::Status { .. } => "PLATFORM",
         _ => "NETWORK",
+    }
+}
+
+/// `NO_SPACE` for a full disk, else `IO`.
+pub(crate) fn io_code(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => "NO_SPACE",
+        _ => "IO",
     }
 }
 
@@ -137,6 +148,7 @@ api_from!(ResolveError, |e: ResolveError| {
         ResolveError::NotFound(_) => "VOD_NOT_FOUND",
         ResolveError::AuthRequired(_) => "AUTH_REQUIRED",
         ResolveError::Malformed(_) => "FORMAT",
+        ResolveError::Net(n) if n.status() == Some(401) => "AUTH_REQUIRED",
         ResolveError::Net(n) => net_code(n),
     };
     ApiError::new(code, e)
@@ -144,11 +156,13 @@ api_from!(ResolveError, |e: ResolveError| {
 api_from!(project::store::StoreError, |e: project::store::StoreError| match e {
     project::store::StoreError::NotFound(_) => ApiError::new("NOT_FOUND", e),
     project::store::StoreError::Newer(..) => ApiError::new("SCHEMA_NEWER", e),
+    project::store::StoreError::Io(e) => e.into(),
     _ => ApiError::new("IO", e),
 });
-api_from!(std::io::Error, |e| ApiError::new("IO", e));
+api_from!(std::io::Error, |e: std::io::Error| ApiError::new(io_code(&e), e));
 api_from!(ffmpeg::FfmpegError, |e: ffmpeg::FfmpegError| match e {
     ffmpeg::FfmpegError::Missing => ApiError::new("FFMPEG_MISSING", e),
+    ffmpeg::FfmpegError::Failed(ref m) if m.contains("No space left on device") => ApiError::new("NO_SPACE", e),
     _ => ApiError::new("FFMPEG_FAILED", e),
 });
 api_from!(runtime::ModelError, |e: runtime::ModelError| match e {
@@ -190,8 +204,8 @@ api_from!(crate::export::ExportError, |e: crate::export::ExportError| match e {
 });
 api_from!(tokio::task::JoinError, |e| ApiError::new("INTERNAL", e));
 api_from!(crate::local::LocalError, |e: crate::local::LocalError| match e {
-    crate::local::LocalError::Missing(_) => ApiError::new("NOT_FOUND", e),
-    crate::local::LocalError::NoAudio(_) => ApiError::new("FORMAT", e),
+    crate::local::LocalError::Missing(_) => ApiError::new("FILE_MISSING", e),
+    crate::local::LocalError::NoAudio(_) => ApiError::new("FILE_NO_AUDIO", e),
     crate::local::LocalError::Ffmpeg(f) => f.into(),
     crate::local::LocalError::Io(e) => e.into(),
 });
@@ -341,6 +355,8 @@ pub struct Engine {
     pub(crate) queue: Mutex<Vec<crate::queue::QueueEntry>>,
     pub(crate) queue_wake: tokio::sync::Notify,
     pub(crate) queue_worker: AtomicBool,
+    /// write the queue to disk on every change (set by `queue_resume`)
+    pub(crate) queue_saved: AtomicBool,
     /// segment store + fetch scheduler
     pub(crate) video: VideoMgr,
     /// project → lock serialising changes to its stems (ensure, export, cleanup)
@@ -358,7 +374,7 @@ fn keep_awake_while_busy(eng: std::sync::Weak<Engine>) {
             loop {
                 std::thread::sleep(Duration::from_secs(30));
                 let Some(e) = eng.upgrade() else { return };
-                let busy = !e.jobs.lk().is_empty() && e.keep_awake.load(Ordering::Relaxed);
+                let busy = e.keep_awake.load(Ordering::Relaxed) && (!e.jobs.lk().is_empty() || e.video_pending());
                 drop(e);
                 #[cfg(windows)]
                 if busy {
@@ -778,6 +794,25 @@ fn invalid(msg: impl std::fmt::Display) -> ApiError {
     ApiError::new("INVALID_PARAMS", msg)
 }
 
+/// Was the VOD re-packaged since the audio was fetched (chzzk turns the live
+/// rewind into a general VOD, or cuts it into other segments)? Then segment
+/// numbers mean something else and stored video can't be mixed with new.
+fn source_changed(p: &Project, src: &Source) -> bool {
+    let Some(a) = p.audio.as_ref() else { return false };
+    if p.source.as_ref().is_some_and(|s| s.container != src.info.container) {
+        return true;
+    }
+    let first = a.index.first_segment;
+    let Some(now) = src.playlist.durations.get(first..first + a.index.frames.len()) else { return true };
+    // compared where every segment starts; EXTINF rounding adds up slowly
+    let (mut x, mut y) = (0.0, 0.0);
+    a.index.durations.iter().zip(now).any(|(o, n)| {
+        x += o;
+        y += n;
+        (x - y).abs() > 1.0
+    })
+}
+
 fn precondition(msg: impl std::fmt::Display) -> ApiError {
     ApiError::new("PRECONDITION", msg)
 }
@@ -793,7 +828,7 @@ impl Engine {
     pub fn try_new(cfg: EngineConfig, events: UnboundedSender<Event>) -> ApiResult<Arc<Self>> {
         let _ = std::fs::create_dir_all(&cfg.projects_root);
         let lock = crate::prefs::lock_root(&cfg.projects_root)
-            .map_err(|m| ApiError::new("ROOT_LOCKED", m).with_data(json!({ "root": cfg.projects_root })))?;
+            .map_err(|(held, m)| ApiError::new(if held { "ROOT_LOCKED" } else { "ROOT_UNWRITABLE" }, m).with_data(json!({ "root": cfg.projects_root })))?;
         Ok(Self::build(cfg, events, Some(lock)))
     }
 
@@ -844,6 +879,7 @@ impl Engine {
             queue: Mutex::new(Vec::new()),
             queue_wake: tokio::sync::Notify::new(),
             queue_worker: AtomicBool::new(false),
+            queue_saved: AtomicBool::new(false),
             video: VideoMgr::new(video_paused),
             stems_locks: Mutex::new(HashMap::new()),
             last_job_end: Mutex::new(Instant::now()),
@@ -1048,6 +1084,10 @@ impl Engine {
         }
     }
 
+    fn is_dropping(&self, pid: &str) -> bool {
+        self.video.st.lk().projects.get(pid).is_some_and(|ps| ps.dropping)
+    }
+
     /// Start `f` as a background job. One job of each kind per project at a time.
     fn spawn_job<F, Fut>(self: &Arc<Self>, kind: &str, project_id: &str, items: Vec<String>, f: F) -> ApiResult<String>
     where
@@ -1056,6 +1096,10 @@ impl Engine {
     {
         let job_id = project::new_id("j");
         let cancel = CancellationToken::new();
+        // a cleanup or deletion of this project's files is under way (A-06)
+        if self.is_dropping(project_id) {
+            return Err(ApiError::new("BUSY", format!("{project_id} is being cleaned up")));
+        }
         {
             let mut jobs = self.jobs.lk();
             if let Some(j) = jobs.values().find(|j| j.info.project_id == project_id && (j.info.kind == kind || conflicts(&j.info.kind, kind))) {
@@ -1240,13 +1284,14 @@ impl Engine {
         self.forget_ps(id);
         let store = self.store.clone();
         let idc = id.to_string();
-        let external = self.store.is_external(id);
+        let external = self.store.is_external(id).then(|| self.store.dir(id));
         tokio::task::spawn_blocking(move || store.delete(&idc)).await??;
         self.frame_index.lk().remove(id);
         self.sources.lock().await.remove(id);
         self.locks.lk().remove(id);
-        if external {
-            self.apply_locations(|_, dirs| dirs.retain(|d| d.exists()))?;
+        if let Some(gone) = external {
+            // only this one: other folders may be on a drive that isn't connected
+            self.apply_locations(|_, dirs| dirs.retain(|d| d != &gone))?;
         }
         Ok(())
     }
@@ -1257,10 +1302,18 @@ impl Engine {
     /// Returns ids hidden by a project with the same id elsewhere.
     fn apply_locations(&self, f: impl FnOnce(&mut Vec<PathBuf>, &mut Vec<PathBuf>)) -> ApiResult<Vec<(String, PathBuf)>> {
         let mut locs = self.locations.lk();
+        let old = locs.clone();
+        let running: Vec<(String, PathBuf)> = self.jobs.lk().values().map(|j| (j.info.project_id.clone(), self.store.dir(&j.info.project_id))).collect();
         let l = &mut *locs;
         f(&mut l.project_roots, &mut l.project_dirs);
         let before: Vec<String> = self.store.ids();
         let skipped = self.store.set_locations(locs.project_roots.clone(), locs.project_dirs.clone());
+        if let Some((id, _)) = running.iter().find(|(id, d)| self.store.dir(id) != *d) {
+            // its results would be written to another folder
+            *locs = old;
+            self.store.set_locations(locs.project_roots.clone(), locs.project_dirs.clone());
+            return Err(ApiError::new("BUSY", format!("a job is running for {id}")));
+        }
         crate::prefs::save_guarded(&crate::prefs::locations_path(&self.cfg.projects_root), &*locs)?;
         drop(locs);
         let after: Vec<String> = self.store.ids();
@@ -1327,6 +1380,14 @@ impl Engine {
                 }
             }
         })?;
+        // the login saved with the previous folder comes along too (JB-13)
+        let mut jar = self.cookies.lk();
+        if jar.get().is_none()
+            && let Some(c) = CookieJar::load(&dir).get()
+        {
+            jar.set(Some(c))?;
+        }
+        drop(jar);
         let projects: Vec<ProjectSummary> = self.list().into_iter().filter(|s| s.dir.as_ref().is_some_and(|x| !x.starts_with(&self.cfg.projects_root))).collect();
         let skipped: Vec<Value> = skipped.into_iter().map(|(id, d)| json!({ "id": id, "dir": d })).collect();
         Ok(json!({ "projects": projects, "skipped": skipped }))
@@ -1385,13 +1446,20 @@ impl Engine {
             self.emit(Event::ProjectChanged { project: Box::new(p.clone()) });
             return Ok(p);
         }
+        if Path::new(input.trim().trim_matches('"')).is_absolute() {
+            return Err(crate::local::LocalError::Missing(crate::local::normalize(input)).into());
+        }
         let (platform, vid) = crate::platforms::detect(input)?;
         let id = format!("{}-{vid}", platform.as_str());
-        if self.store.exists(&id) {
+        // one at a time per VOD: a second Enter gets the first one's project
+        let lock = self.resolve_locks.lk().entry(format!("{id}#create")).or_default().clone();
+        let _g = lock.lock().await;
+        // (a project without its source was cut short while being created)
+        if self.store.exists(&id) && self.get(&id)?.source.is_some() {
             return self.get(&id);
         }
         let src = self.resolve_fresh(input).await?;
-        let mut p = self.store.create(&id, input)?;
+        let mut p = if self.store.exists(&id) { self.get(&id)? } else { self.store.create(&id, input)? };
         p.source = Some(src.info.clone());
         project::store::write_atomic(&self.store.path(&id, "raw.json"), &serde_json::to_vec_pretty(&src.raw).unwrap())?;
         self.store.save(&mut p)?;
@@ -1440,11 +1508,14 @@ impl Engine {
                 return Err(e);
             }
         };
-        if let Some(a) = &p.audio {
-            let n = a.index.first_segment + a.index.frames.len();
-            if src.playlist.segments.len() < n {
-                return Err(ApiError::new("FORMAT", "the VOD's segment layout changed since the audio was fetched"));
-            }
+        self.adopt_source(p, src).await
+    }
+
+    /// Check a freshly resolved source against the project and cache it. Every
+    /// resolve goes through here before its URLs are used.
+    pub(crate) async fn adopt_source(&self, p: &Project, src: Source) -> ApiResult<Source> {
+        if p.audio.is_some() && source_changed(p, &src) {
+            return Err(ApiError::new("VOD_CHANGED", "the platform re-encoded this VOD: its segments no longer match the fetched audio; fetch the audio again"));
         }
         self.sources.lock().await.insert(p.id.clone(), (src.clone(), Instant::now()));
         // the platform may reorder, add or drop renditions (A-1): keep the
@@ -1701,9 +1772,11 @@ impl Engine {
         if self.get(id)?.pinned && !force {
             return Err(ApiError::new("PINNED", "this project is pinned (kept); unpin it or pass force"));
         }
-        if let Some(j) = self.jobs.lk().values().find(|j| j.info.project_id == id) {
-            return Err(ApiError::new("BUSY", format!("{} is running for {id}", j.info.kind)));
-        }
+        let running = || match self.jobs.lk().values().find(|j| j.info.project_id == id) {
+            Some(j) => Err(ApiError::new("BUSY", format!("{} is running for {id}", j.info.kind))),
+            None => Ok(()),
+        };
+        running()?;
         let lock = self.stems_lock(id);
         let _g = lock.lock().await;
         // A-4: the busy check and the "dropping" mark are one step, so no
@@ -1723,6 +1796,8 @@ impl Engine {
             }
         }
         let _undrop = Undrop(self, id);
+        // again: no job can start from here on
+        running()?;
         let p = self.get(id)?;
         let dir = self.store.dir(id);
         let before = self.storage_usage(id)?;
@@ -1905,15 +1980,18 @@ impl Engine {
             // when audio dropped by cleanup comes back unchanged (C2-4): then
             // the detection and probs.bin stay (checked after the download)
             let refetch = p.audio.clone().filter(|a| a.dropped);
-            if refetch.is_none() {
-                let _ = std::fs::remove_file(eng.store.path(&p.id, "probs.bin"));
-            }
             eng.frame_index.lk().remove(&p.id);
             let keep_or_drop = {
                 let (eng, pid) = (eng.clone(), p.id.clone());
                 move |same: bool| {
                     if !same {
                         let _ = std::fs::remove_file(eng.store.path(&pid, "probs.bin"));
+                        // preview windows are cut from the audio that was just replaced (A-02)
+                        for e in std::fs::read_dir(eng.store.path(&pid, "cache")).into_iter().flatten().flatten() {
+                            if e.file_name().to_string_lossy().starts_with("window_") {
+                                let _ = std::fs::remove_file(e.path());
+                            }
+                        }
                     }
                     same
                 }
@@ -1925,10 +2003,14 @@ impl Engine {
                 let fin = eng.store.path(&p.id, file);
                 (ctx.progress)(Progress::note("audio.fetch", "copy_audio_track", "copying the audio track"));
                 let t0 = Instant::now();
+                let cancel = ctx.cancel.clone();
                 let duration = tokio::task::spawn_blocking(move || -> ApiResult<f64> {
-                    crate::local::extract_audio(&path, track, &out)?;
+                    if let Err(e) = crate::local::extract_audio(&path, track, &out, &cancel) {
+                        let _ = std::fs::remove_file(&out);
+                        return Err(if cancel.is_cancelled() { ApiError::new("CANCELLED", "cancelled") } else { e.into() });
+                    }
                     let d = crate::local::probe(&out)?.duration;
-                    std::fs::rename(&out, &fin)?;
+                    project::store::rename_retry(&out, &fin)?;
                     Ok(d)
                 })
                 .await??;
@@ -1971,11 +2053,22 @@ impl Engine {
                     rendition: None,
                 };
                 let same = keep_or_drop(refetch.as_ref().is_some_and(|a| a.track == Some(track) && (a.duration - state.duration).abs() < 0.01));
+                // another track: what was separated and searched belongs to the
+                // old one (A-01); decided mutes stay, open suggestions go
+                let other_track = p.audio.as_ref().is_some_and(|a| a.track.unwrap_or(0) != track);
                 let p = eng
                     .mutate(&p.id, |p| {
                         p.audio = Some(state);
                         if !same {
                             p.detection = None;
+                        }
+                        if other_track {
+                            p.stems.clear();
+                            p.talk.clear();
+                            p.talk_scanned.clear();
+                            for s in p.songs.iter_mut() {
+                                s.mutes.retain(|m| m.confirmed || m.origin == project::Origin::Manual);
+                            }
                         }
                         Ok(())
                     })
@@ -1983,7 +2076,13 @@ impl Engine {
                 eng.reload_ps(&p.id)?;
                 return Ok(json!({ "audio": p.audio }));
             }
-            let src = eng.source(&p).await?;
+            // fetching the audio is how a re-packaged VOD is adopted (B-2): it is
+            // resolved without the check against the old audio
+            let src = match eng.source(&p).await {
+                Err(e) if e.code == "VOD_CHANGED" => eng.resolve_fresh(&p.input).await?,
+                r => r?,
+            };
+            let repackaged = source_changed(&p, &src);
             let file = "audio.aac";
             // download next to the current audio; it is replaced only on success
             let out = eng.store.path(&p.id, "audio.part.aac");
@@ -2010,7 +2109,7 @@ impl Engine {
                     return Err(e.into());
                 }
             };
-            std::fs::rename(&out, eng.store.path(&p.id, file))?;
+            project::store::rename_retry(&out, &eng.store.path(&p.id, file))?;
             let variant = src.info.audio_variant;
             let rkey = src.info.variants.get(variant).map(vstore::rendition_key);
             // the same audio: same rendition, same AAC frames in every segment
@@ -2027,7 +2126,7 @@ impl Engine {
             // R-17: a different audio index moves the segment times; what was
             // measured against the old one (alignment, views, VOD-placed
             // stems) no longer fits
-            let moved = p.audio.as_ref().is_some_and(|a| {
+            let moved = repackaged || p.audio.as_ref().is_some_and(|a| {
                 a.index.first_segment != r.index.first_segment || a.index.frames != r.index.frames || a.index.sample_rate != r.index.sample_rate
             });
             if moved {
@@ -2038,6 +2137,10 @@ impl Engine {
                     ps.idx_dirty = true;
                 })?;
                 eng.save_index(&p.id);
+            }
+            if repackaged {
+                tracing::warn!("{}: the VOD was re-packaged; the video fetched before is dropped, songs stay", p.id);
+                eng.drop_segments(&p.id)?;
             }
             let p = eng
                 .mutate(&p.id, |p| {
@@ -2050,6 +2153,15 @@ impl Engine {
                     if moved {
                         // their files become leftovers, swept later
                         p.stems.clear();
+                    }
+                    if let Some(s) = p.source.as_mut().filter(|s| repackaged || s.container != src.info.container) {
+                        s.container = src.info.container;
+                        s.variants = src.info.variants.clone();
+                        s.audio_variant = src.info.audio_variant;
+                        s.duration = src.info.duration;
+                    }
+                    if let Some(v) = p.vod.as_mut().filter(|_| repackaged) {
+                        v.code = None;
                     }
                     Ok(())
                 })
@@ -2115,15 +2227,15 @@ impl Engine {
             let segs = a.segments.clone();
             let p = eng
                 .mutate(&p.id, |p| {
-                    p.detection = Some(Detection {
+                    let d = Detection {
                         probs_file: "probs.bin".into(),
                         params,
                         segments: a.segments.clone(),
                         candidates: a.candidates.clone(),
                         device,
-                    });
-                    p.apply_detection(&a);
-                            Ok(())
+                    };
+                    p.apply_detection(&a, d);
+                    Ok(())
                 })
                 .await?;
             Ok(json!({ "segments": segs, "songs": p.songs.len(), "candidates": a.candidates.len() }))
@@ -2144,14 +2256,14 @@ impl Engine {
         .ok_or_else(|| precondition("run detection first"))?;
         self.mutate(id, |p| {
             let device = p.detection.as_ref().map(|d| d.device).unwrap_or(runtime::Device::Cpu);
-            p.detection = Some(Detection {
+            let d = Detection {
                 probs_file: "probs.bin".into(),
                 params,
                 segments: a.segments.clone(),
                 candidates: a.candidates.clone(),
                 device,
-            });
-            p.apply_detection(&a);
+            };
+            p.apply_detection(&a, d);
             Ok(())
         })
         .await
@@ -2297,15 +2409,19 @@ impl Engine {
             let out_dir = p.settings.output_dir.clone().map(PathBuf::from).unwrap_or_else(|| eng.store.dir(&p.id).join("exports"));
             std::fs::create_dir_all(&out_dir)?;
             let format = opts.format.unwrap_or_default();
+            // cancelling stops every download this export asked for (JB-2)
+            let cancelled = || {
+                for r in waiting.values() {
+                    let _ = eng.video_cancel(&p.id, Some(r));
+                }
+                ApiError::new("CANCELLED", "cancelled")
+            };
             let mut results = Vec::new();
             let mut stems_out = Vec::new();
             let mut failed = Vec::new();
             for (k, s0) in order.iter().enumerate() {
                 if ctx.cancel.is_cancelled() {
-                    for r in waiting.values() {
-                        let _ = eng.video_cancel(&p.id, Some(r));
-                    }
-                    return Err(ApiError::new("CANCELLED", "cancelled"));
+                    return Err(cancelled());
                 }
                 (ctx.progress)(Progress {
                     message: Some(format!("song {}/{}", k + 1, order.len())),
@@ -2321,7 +2437,10 @@ impl Engine {
                 };
                 let sctx = JobCtx { progress: tagged.clone(), ..ctx.clone() };
                 if let Some(rid) = waiting.get(&s0.id) {
-                    eng.wait_request(&p.id, rid, &sctx).await?;
+                    match eng.wait_request(&p.id, rid, &sctx).await {
+                        Err(e) if e.code == "CANCELLED" => return Err(cancelled()),
+                        r => r?,
+                    }
                 }
                 match eng.export_one(&p.id, &s0.id, &opts, format, &out_dir, &sctx).await {
                     Ok(SongExport::Rendered(r)) => results.push(json!({ "song_id": s0.id, "result": r })),
@@ -2331,7 +2450,7 @@ impl Engine {
                             results.push(json!({ "song_id": s0.id, "result": r }));
                         }
                     }
-                    Err(e) if e.code == "CANCELLED" => return Err(e),
+                    Err(e) if e.code == "CANCELLED" => return Err(cancelled()),
                     Err(e) if order.len() == 1 => return Err(e),
                     Err(e) => {
                         tracing::warn!("export of {} failed: {e}", s0.id);
@@ -2357,7 +2476,12 @@ impl Engine {
         if !missing.is_empty() {
             let gone = p.vod.as_ref().is_some_and(|v| v.status == project::VodState::Gone);
             let msg = if gone { "the replay is gone and part of this song has no video" } else { "part of this song has no video" };
-            return Err(ApiError::new("VIDEO_MISSING", msg).with_data(json!({ "ranges": missing, "songs": [{ "song_id": sid, "ranges": missing }], "vod_gone": gone })));
+            // why the download failed, when it did (JB-3)
+            let cause = self.with_ps(pid, |ps| {
+                let tl = ps.tl.clone()?;
+                tl.segments_in(&missing, 0.0).into_iter().find_map(|i| ps.idx.failed.get(&i)).map(|f| json!({ "code": f.code, "message": f.message }))
+            })?;
+            return Err(ApiError::new("VIDEO_MISSING", msg).with_data(json!({ "ranges": missing, "songs": [{ "song_id": sid, "ranges": missing }], "vod_gone": gone, "cause": cause })));
         }
         let video = format.has_video() && (!opts.stems || opts.also_render);
         let copy = video && opts.video_codec.as_deref().unwrap_or(&p.settings.video_codec) == "copy";
@@ -2368,6 +2492,9 @@ impl Engine {
         let around: Vec<Range> = ranges::intersect(&[((s.start - pre).max(0.0), s.end + handles)], &have);
         let window = around.iter().find(|r| r.0 <= s.start + 0.05 && r.1 >= s.end - 0.05).copied().unwrap_or((s.start, s.end));
         self.stems_ensure(pid, &[window], ctx).await?;
+        // read under the lock: a separation in between replaces the span folders
+        let lock = self.stems_lock(pid);
+        let _g = lock.lock().await;
         let p = self.get(pid)?;
         // the separated range around the song bounds the audio window
         let sep = p.stems.iter().find(|x| x.start <= s.start + 1e-6 && x.end >= s.end - 1e-6).map(|x| (x.start, x.end));
@@ -2375,8 +2502,6 @@ impl Engine {
             Some((x, y)) => (window.0.max(x), window.1.min(y)),
             None => (s.start, s.end),
         };
-        let lock = self.stems_lock(pid);
-        let _g = lock.lock().await;
         let all: Vec<&Song> = p.songs.iter().filter(|x| x.enabled).collect();
         let number = all.iter().position(|x| x.id == s.id).map(|i| i + 1).unwrap_or(1);
         let name = naming::limit_len(&naming::render_name(&p.settings.filename_template, &p, &s, number));
@@ -2452,7 +2577,8 @@ impl Engine {
             video_offset,
             keep_frame_times: !copy_ok,
             mutes,
-            out: naming::unique_path(out_dir, &name, format.extension()),
+            // the final name appears only on a finished file (JB-8)
+            out: out_dir.join(format!("{name}.{}.part.{}", project::new_id(""), format.extension())),
             format,
             video_codec: codec,
             video_quality: p.settings.video_quality,
@@ -2465,7 +2591,19 @@ impl Engine {
             metadata: song_metadata(&p, &s),
         };
         let (cancel, progress) = (ctx.cancel.clone(), ctx.progress.clone());
-        let r = tokio::task::spawn_blocking(move || export_song(&spec, &progress, &cancel)).await??;
+        let (dir, ext) = (out_dir.to_path_buf(), format.extension());
+        let r = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+            let mut r = export_song(&spec, &progress, &cancel)?;
+            // pick the free name and take it in one step: two projects can
+            // export the same name into one folder (D-08)
+            static NAMING: Mutex<()> = Mutex::new(());
+            let _g = NAMING.lk();
+            let out = naming::unique_path(&dir, &name, ext);
+            project::store::rename_retry(&r.path, &out)?;
+            r.path = out;
+            Ok(r)
+        })
+        .await??;
         let info = project::ExportInfo { path: r.path.to_string_lossy().into_owned(), exported_at: project::now(), duration: r.duration };
         let sidc = s.id.clone();
         self.mutate(pid, |p| {
@@ -2656,7 +2794,9 @@ fn song_metadata(p: &Project, s: &Song) -> Vec<(String, String)> {
     ];
     if let Some(x) = src {
         let t = s.start.max(0.0) as u64;
-        m.push(("comment".into(), format!("{} @ {}:{:02}:{:02}", x.url, t / 3600, t / 60 % 60, t % 60)));
+        // a recording's `url` is a path on this PC; exports get shared
+        let from = if x.platform == crate::source::Platform::Local { &x.title } else { &x.url };
+        m.push(("comment".into(), format!("{from} @ {}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)));
     }
     m
 }

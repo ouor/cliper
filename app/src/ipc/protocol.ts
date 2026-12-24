@@ -167,7 +167,8 @@ export interface Methods {
   "job.cancel": { params: { job_id: string }; result: boolean };
 
   // ── batch queue (sequential, unattended) ──
-  "queue.add": { params: { inputs: string[]; through?: QueueThrough }; result: QueueEntry[] };
+  /** `settings` / `params`: for the projects it creates (app defaults) */
+  "queue.add": { params: { inputs: string[]; through?: QueueThrough; settings?: Partial<Settings>; params?: Params | null }; result: QueueEntry[] };
   "queue.list": { params: NoParams; result: QueueEntry[] };
   /** Cancel a waiting entry, or the running one (cancels its current job). */
   "queue.cancel": { params: { entry_id: string }; result: boolean };

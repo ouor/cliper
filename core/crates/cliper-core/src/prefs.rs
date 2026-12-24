@@ -121,7 +121,8 @@ pub fn load_locations(root: &Path) -> (Locations, Option<String>) {
 #[derive(Debug)]
 pub struct RootLock(#[allow(dead_code)] std::fs::File);
 
-pub fn lock_root(root: &Path) -> Result<RootLock, String> {
+/// `Err((held, message))`: `held` = another engine has it (else the folder can't be written).
+pub fn lock_root(root: &Path) -> Result<RootLock, (bool, String)> {
     let path = root.join(".cliper.lock");
     let open = || {
         let mut o = std::fs::OpenOptions::new();
@@ -142,16 +143,22 @@ pub fn lock_root(root: &Path) -> Result<RootLock, String> {
                 let _ = writeln!(f, "pid {} since {}", std::process::id(), chrono::Utc::now().to_rfc3339());
                 return Ok(RootLock(f));
             }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.kind() == std::io::ErrorKind::NotFound => {
+                return Err((false, format!("the projects folder {} can't be written: {e}", root.display())));
+            }
             Err(e) => {
                 last = Some(e);
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
     }
-    Err(format!(
-        "another Cliper engine is using the projects folder {} ({}); close it first",
-        root.display(),
-        last.map(|e| e.to_string()).unwrap_or_default()
+    Err((
+        true,
+        format!(
+            "another Cliper engine is using the projects folder {} ({}); close it first",
+            root.display(),
+            last.map(|e| e.to_string()).unwrap_or_default()
+        ),
     ))
 }
 
@@ -183,7 +190,7 @@ mod tests {
         // a second engine can't take the same folder
         let lk = lock_root(&root).unwrap();
         #[cfg(windows)]
-        assert!(lock_root(&root).is_err());
+        assert!(lock_root(&root).unwrap_err().0, "held by another, not a permission problem");
         drop(lk);
         assert!(lock_root(&root).is_ok());
         let _ = std::fs::remove_dir_all(&d);

@@ -204,6 +204,9 @@ pub struct VideoIndex {
     pub renditions: BTreeMap<usize, Rendition>,
     /// ranges to separate once fetched (`video.fetch {process}`), kept until done
     pub pending_process: Vec<Range>,
+    /// ranges the running `stems.ensure` took from `pending_process`; back to
+    /// pending when the engine stops before it ends
+    pub processing: Vec<Range>,
     /// problems met while loading (a corrupt file set aside), for `VideoState.warnings`
     #[serde(skip)]
     pub warnings: Vec<String>,
@@ -227,7 +230,11 @@ impl VideoIndex {
             if ver > INDEX_VERSION {
                 return Some(Err(IndexError::Newer(ver)));
             }
-            serde_json::from_value::<Self>(v).ok().map(Ok)
+            let mut i = serde_json::from_value::<Self>(v).ok()?;
+            // never follow a path out of the project folder
+            i.legacy.retain(|l| crate::project::store::is_inside(&l.file));
+            i.views.retain(|x| crate::project::store::is_inside(&x.file));
+            Some(Ok(i))
         };
         if !path.exists() {
             return Ok(Self { version: INDEX_VERSION, ..Default::default() });
@@ -246,6 +253,8 @@ impl VideoIndex {
         let w = format!("video/index.json could not be read; set aside as {}; {how}", bad.file_name().unwrap().to_string_lossy());
         tracing::error!("{}: {w}", project_dir.display());
         idx.warnings.push(w);
+        // written at once: the next load would otherwise find no index at all
+        let _ = idx.save(project_dir);
         Ok(idx)
     }
 
