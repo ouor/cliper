@@ -27,4 +27,8 @@ suggestions_by_song: { [key in string]: number },
 /**
  * requested ranges without video (not separated)
  */
-no_video: Array<[number, number]>, };
+no_video: Array<[number, number]>, 
+/**
+ * video and analysis audio were lined up without a confirmed match
+ */
+align_uncertain: boolean, };

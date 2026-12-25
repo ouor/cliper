@@ -61,30 +61,53 @@ fn ramp(k: usize, n: usize) -> f32 {
     (0.5 - 0.5 * (std::f64::consts::PI * k as f64 / n as f64).cos()) as f32
 }
 
-/// Render interleaved stereo `[in_t, out_t)` (clip seconds) at `rate`.
-/// `fade_in` / `fade_out` (s) shape the very start / end (min 5 ms against clicks).
-#[allow(clippy::too_many_arguments)]
-pub fn render(orig: &[f32], vocals: &[f32], rate: u32, in_t: f64, out_t: f64, mutes: &[MuteSpan], fade_in: f64, fade_out: f64) -> Vec<f32> {
-    let frames = orig.len().min(vocals.len()) / 2;
-    let a = ((in_t.max(0.0) * rate as f64).round() as usize).min(frames);
-    let b = ((out_t * rate as f64).round() as usize).clamp(a, frames);
-    let n = b - a;
-    let fi = ((fade_in.max(0.005) * rate as f64) as usize).min(n / 2);
-    let fo = ((fade_out.max(0.005) * rate as f64) as usize).min(n / 2);
-    let mut out = Vec::with_capacity(n * 2);
-    // only mutes touching the range matter
-    let mutes: Vec<MuteSpan> = mutes.iter().copied().filter(|m| m.end > in_t && m.start < out_t && m.floor() < 1.0).collect();
-    for k in 0..n {
-        let i = a + k;
-        let g = if mutes.is_empty() { 1.0 } else { gain_at(i as f64 / rate as f64, &mutes) };
-        let e = ramp(k, fi) * ramp(n - 1 - k, fo);
-        for c in 0..2 {
-            let o = orig[2 * i + c];
-            let v = if g >= 1.0 { o } else { o - (1.0 - g) * vocals[2 * i + c] };
-            out.push(v * e);
+/// Renders a song of `n` frames piece by piece (a long one doesn't fit in
+/// memory as a whole): frame `k` of the song is source frame `base + k`.
+pub struct Renderer {
+    rate: f64,
+    n: usize,
+    base: i64,
+    fi: usize,
+    fo: usize,
+    mutes: Vec<MuteSpan>,
+}
+
+impl Renderer {
+    /// `mutes` are in source seconds. `fade_in` / `fade_out` (s) shape the very
+    /// start / end (min 5 ms against clicks).
+    pub fn new(rate: u32, base: i64, n: usize, mutes: &[MuteSpan], fade_in: f64, fade_out: f64) -> Self {
+        let rate = rate as f64;
+        let frames = |s: f64| ((s.max(0.005) * rate) as usize).min(n / 2);
+        let (t0, t1) = (base as f64 / rate, (base + n as i64) as f64 / rate);
+        Self {
+            rate,
+            n,
+            base,
+            fi: frames(fade_in),
+            fo: frames(fade_out),
+            // only mutes touching the song matter
+            mutes: mutes.iter().copied().filter(|m| m.end > t0 && m.start < t1 && m.floor() < 1.0).collect(),
         }
     }
-    out
+
+    /// Song frames from `k0` on, from the same frames of the original and of
+    /// the vocals (interleaved stereo; without vocals nothing is muted).
+    pub fn chunk(&self, k0: usize, orig: &[f32], vocals: Option<&[f32]>) -> Vec<f32> {
+        let mut out = Vec::with_capacity(orig.len());
+        for (j, o) in orig.chunks_exact(2).enumerate() {
+            let k = k0 + j;
+            let g = if self.mutes.is_empty() { 1.0 } else { gain_at((self.base + k as i64) as f64 / self.rate, &self.mutes) };
+            let e = ramp(k, self.fi) * ramp((self.n - 1).saturating_sub(k), self.fo);
+            for c in 0..2 {
+                let v = match vocals {
+                    Some(v) if g < 1.0 => o[c] - (1.0 - g) * v[2 * j + c],
+                    _ => o[c],
+                };
+                out.push(v * e);
+            }
+        }
+        out
+    }
 }
 
 /// The clip audio with mutes applied over its whole length (no fades) — for
@@ -144,10 +167,27 @@ mod tests {
     fn untouched_is_identity_inside_fades() {
         let orig: Vec<f32> = (0..2000).map(|i| (i as f32 * 0.01).sin()).collect();
         let voc = vec![0.3f32; 2000];
-        let out = render(&orig, &voc, 100, 0.0, 10.0, &[], 0.0, 0.0);
+        let out = Renderer::new(100, 0, 1000, &[], 0.0, 0.0).chunk(0, &orig, Some(&voc));
         // with minimal (5 ms → 0 samples at 100 Hz) fades the samples are untouched
         assert_eq!(out, orig);
         let full = render_full(&orig, &voc, 100, &[]);
         assert_eq!(full, orig);
+    }
+
+    #[test]
+    fn chunks_give_the_same_song_as_one_piece() {
+        let orig: Vec<f32> = (0..4000).map(|i| (i as f32 * 0.01).sin()).collect();
+        let voc: Vec<f32> = (0..4000).map(|i| (i as f32 * 0.03).cos() * 0.5).collect();
+        let m = [MuteSpan { start: 7.0, end: 12.0, fade_in: 1.0, fade_out: 1.0, gain_db: None }];
+        let r = Renderer::new(100, 300, 2000, &m, 2.0, 3.0);
+        let whole = r.chunk(0, &orig, Some(&voc));
+        let mut parts = Vec::new();
+        for k in (0..2000).step_by(700) {
+            let e = (k + 700).min(2000);
+            parts.extend(r.chunk(k, &orig[2 * k..2 * e], Some(&voc[2 * k..2 * e])));
+        }
+        assert_eq!(whole, parts);
+        // source second 9 (song second 6) is fully muted: orig − vocals
+        assert!((whole[1200] - (orig[1200] - voc[1200])).abs() < 1e-6);
     }
 }

@@ -158,7 +158,7 @@ pub fn parse_media(text: &str, media_url: &str, propagate_query: Option<&str>) -
                 pl.init_url = Some(with_query(&join(media_url, u), propagate_query));
             }
         } else if let Some(rest) = ln.strip_prefix("#EXTINF:") {
-            pending = rest.split(',').next().and_then(|d| d.trim().parse().ok()).or(Some(0.0));
+            pending = rest.split(',').next().and_then(|d| d.trim().parse().ok()).filter(|d: &f64| (0.0..=3600.0).contains(d)).or(Some(0.0));
         } else if !ln.is_empty() && !ln.starts_with('#') {
             pl.segments.push(with_query(&join(media_url, ln), propagate_query));
             pl.durations.push(pending.take().unwrap_or(0.0));
@@ -182,6 +182,9 @@ mod tests {
         let pl = parse_media(media, "https://cdn.x/v/1080p/a/vod.m3u8", None);
         assert_eq!(pl.init_url.as_deref(), Some("https://cdn.x/v/1080p/a/init.m4s"));
         assert_eq!(pl.segments.len(), 3);
+        // values no segment can have (B-21)
+        let odd = parse_media("#EXTINF:inf,\na\n#EXTINF:NaN,\nb\n#EXTINF:-3,\nc\n#EXTINF:1e300,\nd\n#EXTINF:4,\ne\n", "https://x/y", None);
+        assert_eq!(odd.durations, vec![0.0, 0.0, 0.0, 0.0, 4.0]);
         let r = pl.segment_range(3.0, Some(4.6));
         assert_eq!((r.first, r.last), (1, 3));
         assert!((r.trim - 1.0).abs() < 1e-9);

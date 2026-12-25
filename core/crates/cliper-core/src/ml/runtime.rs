@@ -103,6 +103,16 @@ pub struct CudaStatus {
 
 static CUDA_STATUS: Mutex<Option<CudaStatus>> = Mutex::new(None);
 
+/// When CUDA last failed to start, if it had worked before in this process.
+static CUDA_LOST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// A GPU that worked and then failed (driver restart, waking from sleep) is
+/// worth another try after a while; without this a session opened on the CPU
+/// meanwhile would stay there until the engine restarts (C-8).
+pub fn gpu_worth_retrying() -> bool {
+    CUDA_LOST.lk().is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(120))
+}
+
 pub fn cuda_status() -> Option<CudaStatus> {
     CUDA_STATUS.lk().clone()
 }
@@ -142,11 +152,16 @@ pub fn open_session(model: &Path, prefer_cpu: bool) -> Result<(Session, Device),
         match build(true) {
             Ok(s) => {
                 *CUDA_STATUS.lk() = Some(CudaStatus { ok: true, reason: None });
+                *CUDA_LOST.lk() = None;
                 return Ok((s, Device::Cuda));
             }
             Err(e) => {
                 tracing::warn!("CUDA execution provider unavailable, falling back to CPU: {e}");
-                *CUDA_STATUS.lk() = Some(CudaStatus { ok: false, reason: Some(e.to_string()) });
+                let mut lost = CUDA_LOST.lk();
+                let worked = CUDA_STATUS.lk().replace(CudaStatus { ok: false, reason: Some(e.to_string()) }).is_some_and(|s| s.ok);
+                if worked || lost.is_some() {
+                    *lost = Some(std::time::Instant::now());
+                }
             }
         }
     }

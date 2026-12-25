@@ -28,3 +28,21 @@ pub async fn resolve(video: &str, cookies: Option<&BTreeMap<String, String>>) ->
         Platform::Local => Err(ResolveError::Unrecognized(video.to_string())),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_in_any_case() {
+        for (x, want) in [
+            ("https://CHZZK.naver.com/Video/123", (Platform::Chzzk, "123")),
+            ("Chzzk:123", (Platform::Chzzk, "123")),
+            ("SOOP:208278235", (Platform::Soop, "208278235")),
+            ("HTTPS://VOD.SoopLive.com/player/208278235", (Platform::Soop, "208278235")),
+        ] {
+            let (p, id) = detect(x).unwrap();
+            assert_eq!((p.as_str(), id.as_str()), (want.0.as_str(), want.1), "{x}");
+        }
+    }
+}

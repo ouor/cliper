@@ -24,6 +24,7 @@ import type { ExportResult } from "./generated/ExportResult";
 import type { JobInfo } from "./generated/JobInfo";
 import type { Params } from "./generated/Params";
 import type { Project } from "./generated/Project";
+import type { ProjectProblems } from "./generated/ProjectProblems";
 import type { ProjectSummary } from "./generated/ProjectSummary";
 import type { QueueEntry } from "./generated/QueueEntry";
 import type { QueueThrough } from "./generated/QueueThrough";
@@ -67,8 +68,11 @@ export interface Methods {
 
   "project.list": { params: NoParams; result: ProjectSummary[] };
   /** Resolve a VOD (URL, chzzk number, "soop:<id>") or open a local recording (absolute
-   *  path), creating — or reopening — its project. */
-  "project.create": { params: { input: string }; result: Project };
+   *  path), creating — or reopening — its project. LOCATION_OFFLINE {dir}: its project is on a
+   *  place that isn't connected; `force` makes a new one anyway. */
+  "project.create": { params: { input: string; force?: boolean }; result: Project };
+  /** Project folders that don't open, and registered locations that can't be reached now. */
+  "project.problems": { params: NoParams; result: ProjectProblems };
   "project.get": { params: { id: string }; result: Project };
   "project.delete": { params: { id: string }; result: true };
   /** Replaces settings; re-plans clips (margins may have changed). */
@@ -114,6 +118,9 @@ export interface Methods {
   "video.fetch": { params: { id: string } & Partial<FetchArgs>; result: FetchPlan };
   /** Same as video.fetch without queuing: missing seconds and estimated bytes (tooltips). */
   "video.estimate": { params: { id: string } & Partial<FetchArgs>; result: FetchPlan };
+  /** The video at `t` doesn't play: fetch the part around it again (local: cut the preview again,
+   *  result null). Nothing is deleted when the replay is gone or can't be checked. */
+  "video.refetch": { params: { id: string; t: number }; result: FetchPlan | null };
   /** Cancel one request (or all of the project's); fetched video stays. */
   "video.cancel": { params: { id: string; request_id?: string | null }; result: { cancelled: number } };
   /** Move a request: "now" = fetch it first. */

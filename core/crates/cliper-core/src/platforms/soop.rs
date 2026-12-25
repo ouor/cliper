@@ -31,7 +31,7 @@ pub fn matches(video: &str) -> Option<String> {
     // sooplive.com, plus the older sooplive.co.kr / afreecatv.com domains
     let host = r"(?:sooplive\.com|sooplive\.co\.kr|afreecatv\.com)";
     for pat in [format!(r"{host}/player/(\d+)"), format!(r"vod\.{host}/.*?(\d{{6,}})"), r"^soop:\s*(\d+)\s*$".to_string()] {
-        if let Some(c) = Regex::new(&pat).unwrap().captures(video.trim()) {
+        if let Some(c) = Regex::new(&format!("(?i){pat}")).unwrap().captures(video.trim()) {
             return Some(c[1].to_string());
         }
     }
@@ -166,6 +166,7 @@ pub async fn resolve(video_id: &str, cookies: Option<&BTreeMap<String, String>>)
             notes,
             notices,
             audio_tracks: Vec::new(),
+            fingerprint: None,
         },
         playlist,
         init,

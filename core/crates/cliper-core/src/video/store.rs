@@ -207,6 +207,9 @@ pub struct VideoIndex {
     /// ranges the running `stems.ensure` took from `pending_process`; back to
     /// pending when the engine stops before it ends
     pub processing: Vec<Range>,
+    /// segments fetched from a lower rendition than asked for (broken CDN
+    /// copy): their neighbours don't continue that rendition (B-12)
+    pub substitutes: std::collections::BTreeSet<usize>,
     /// problems met while loading (a corrupt file set aside), for `VideoState.warnings`
     #[serde(skip)]
     pub warnings: Vec<String>,

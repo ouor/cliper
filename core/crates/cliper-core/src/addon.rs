@@ -69,7 +69,8 @@ pub fn has_cuda_runtime(dir: &Path) -> bool {
 
 pub fn cuda_status(gpu_present: bool, runtime_dirs: &[PathBuf]) -> CudaAddon {
     let dir = cuda_addon_dir();
-    let installed = has_cuda_runtime(&dir) && dir.join("addon.json").is_file();
+    let whole = |d: &Path| has_cuda_runtime(d) && d.join("addon.json").is_file();
+    let installed = whole(&beside(&dir, "next")) || (whole(&dir) && !beside(&dir, "remove").exists());
     let elsewhere = runtime_dirs.iter().any(|d| d != &dir && has_cuda_runtime(d));
     CudaAddon {
         version: CUDA_ADDON_VERSION.into(),
@@ -82,6 +83,38 @@ pub fn cuda_status(gpu_present: bool, runtime_dirs: &[PathBuf]) -> CudaAddon {
     }
 }
 
+/// `<dir>.<what>`: `next` = a new install waiting to replace `dir`, `remove` =
+/// `dir` is to be deleted, `old` = what a swap left behind.
+fn beside(dir: &Path, what: &str) -> PathBuf {
+    dir.with_file_name(format!("{}.{what}", dir.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// Finish an install or removal that waited because this engine's DLLs were
+/// loaded from the folder (D-06). Call before anything loads the runtime.
+pub fn apply_pending(dir: &Path) {
+    let _ = std::fs::remove_dir_all(beside(dir, "old"));
+    if beside(dir, "remove").exists() && take_away(dir) {
+        let _ = std::fs::remove_file(beside(dir, "remove"));
+    }
+    let next = beside(dir, "next");
+    if next.join("addon.json").is_file()
+        && take_away(dir)
+        && let Err(e) = std::fs::rename(&next, dir)
+    {
+        tracing::warn!("CUDA add-on: {e}");
+    }
+}
+
+/// Move the folder out of the way whole, or not at all: a folder in use must
+/// not lose some of its files.
+fn take_away(dir: &Path) -> bool {
+    let old = beside(dir, "old");
+    let _ = std::fs::remove_dir_all(&old);
+    let gone = !dir.exists() || std::fs::rename(dir, &old).is_ok();
+    let _ = std::fs::remove_dir_all(&old);
+    gone
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AddonError {
     #[error("download failed: {0}")]
@@ -92,6 +125,8 @@ pub enum AddonError {
     Incomplete(String),
     #[error("cancelled")]
     Cancelled,
+    #[error("not enough disk space: need about {} MB, {} MB free", need >> 20, free >> 20)]
+    NoSpace { need: u64, free: u64 },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("archive: {0}")]
@@ -105,19 +140,48 @@ pub async fn install_cuda(progress: ProgressFn, cancel: CancellationToken) -> Re
     install_from(&url, CUDA_ADDON_SHA256, &cuda_addon_dir(), progress, cancel).await
 }
 
+/// The unpacked DLLs take about this much more than the zip.
+const UNPACKED: u64 = 3 << 29;
+
+fn check_space(dir: &Path, need: u64) -> Result<(), AddonError> {
+    match crate::storage::free_space(dir) {
+        Some(free) if free < need => Err(AddonError::NoSpace { need, free }),
+        _ => Ok(()),
+    }
+}
+
 pub async fn install_from(url: &str, sha256: &str, dir: &Path, progress: ProgressFn, cancel: CancellationToken) -> Result<PathBuf, AddonError> {
     let parent = dir.parent().ok_or_else(|| AddonError::Zip("bad add-on folder".into()))?.to_path_buf();
     std::fs::create_dir_all(&parent)?;
     let part = parent.join(format!("{}.zip.part", CUDA_ADDON_VERSION));
+    let r = match download(url, sha256, &part, &progress, &cancel).await {
+        // unpack next to the target, then swap it in
+        Ok(got) => place(&part, &got, dir, progress, cancel).await,
+        Err(e) => Err(e),
+    };
+    // a gigabyte nobody will use again (D-16)
+    let _ = std::fs::remove_file(&part);
+    r
+}
 
-    // 1) download (streamed to disk, hashed on the way); a dropped connection
+/// Download to `part`; returns its verified SHA-256.
+async fn download(url: &str, sha256: &str, part: &Path, progress: &ProgressFn, cancel: &CancellationToken) -> Result<String, AddonError> {
+    // before the next try; cancelling doesn't wait for it
+    let pause = async |attempt: u32| {
+        tokio::select! {
+            _ = cancel.cancelled() => Err(AddonError::Cancelled),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2 * attempt as u64)) => Ok(()),
+        }
+    };
+
+    // streamed to disk, hashed on the way); a dropped connection
     //    resumes with a Range request (a ~1 GB download over home Wi-Fi drops)
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(20))
         .read_timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| AddonError::Net(e.to_string()))?;
-    let mut file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&part)?);
+    let mut file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(part)?);
     let mut hasher = Sha256::new();
     let (mut done, mut total, mut attempt) = (0u64, 0u64, 0u32);
     loop {
@@ -125,34 +189,36 @@ pub async fn install_from(url: &str, sha256: &str, dir: &Path, progress: Progres
         if done > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={done}-"));
         }
-        let resp = match req.send().await {
+        let sent = tokio::select! {
+            _ = cancel.cancelled() => return Err(AddonError::Cancelled),
+            r = req.send() => r,
+        };
+        let resp = match sent {
             Ok(r) if r.status().is_success() => r,
             Ok(r) if attempt >= 5 => return Err(AddonError::Net(format!("HTTP {}", r.status()))),
             Err(e) if attempt >= 5 => return Err(AddonError::Net(e.to_string())),
             _ => {
                 attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_secs(2 * attempt as u64)).await;
+                pause(attempt).await?;
                 continue;
             }
         };
         if done > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             // the server ignored the range: start over
-            file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&part)?);
+            file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(part)?);
             hasher = Sha256::new();
             done = 0;
         }
         if done == 0 {
             total = resp.content_length().unwrap_or(0);
+            // (small files are tests)
+            check_space(part, total + if total > 1 << 28 { UNPACKED } else { 0 })?;
         }
         let mut stream = resp.bytes_stream();
         let mut broke = None;
         loop {
             let next = tokio::select! {
-                _ = cancel.cancelled() => {
-                    drop(file);
-                    let _ = std::fs::remove_file(&part);
-                    return Err(AddonError::Cancelled);
-                }
+                _ = cancel.cancelled() => return Err(AddonError::Cancelled),
                 x = stream.next() => x,
             };
             match next {
@@ -177,7 +243,7 @@ pub async fn install_from(url: &str, sha256: &str, dir: &Path, progress: Progres
                     return Err(AddonError::Net(reason.unwrap_or_else(|| "connection closed early".into())));
                 }
                 tracing::warn!("add-on download interrupted at {done}/{total} ({reason:?}); resuming");
-                tokio::time::sleep(std::time::Duration::from_secs(2 * attempt as u64)).await;
+                pause(attempt).await?;
             }
         }
     }
@@ -185,14 +251,9 @@ pub async fn install_from(url: &str, sha256: &str, dir: &Path, progress: Progres
     drop(file);
     let got = format!("{:x}", hasher.finalize());
     if !sha256.eq_ignore_ascii_case(&got) {
-        let _ = std::fs::remove_file(&part);
         return Err(AddonError::Checksum);
     }
-
-    // 2) unpack next to the target, then swap it in
-    let r = place(&part, &got, dir, progress, cancel).await;
-    let _ = std::fs::remove_file(&part);
-    r
+    Ok(got)
 }
 
 /// Install from a zip the user already has (e.g. downloaded from a private
@@ -225,6 +286,7 @@ pub async fn install_cuda_from_file(zip: &Path, progress: ProgressFn, cancel: Ca
     if !CUDA_ADDON_SHA256.eq_ignore_ascii_case(&got) {
         return Err(AddonError::Checksum);
     }
+    check_space(&dir, UNPACKED)?;
     place(zip, &got, &dir, progress, cancel).await
 }
 
@@ -249,8 +311,13 @@ async fn place(zip: &Path, sha: &str, dir: &Path, progress: ProgressFn, cancel: 
         staging.join("addon.json"),
         serde_json::to_vec_pretty(&serde_json::json!({ "version": CUDA_ADDON_VERSION, "sha256": got, "installed_at": crate::project::now() })).unwrap(),
     )?;
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::rename(&staging, dir)?;
+    // while this engine runs on the installed DLLs the folder can't be
+    // replaced: the next start does it (D-06)
+    let next = beside(dir, "next");
+    let _ = std::fs::remove_dir_all(&next);
+    std::fs::rename(&staging, &next)?;
+    let _ = std::fs::remove_file(beside(dir, "remove"));
+    apply_pending(dir);
     Ok(dir.to_path_buf())
 }
 
@@ -284,11 +351,15 @@ fn unpack(zip_path: &Path, out: &Path, progress: &ProgressFn, cancel: &Cancellat
     Ok(())
 }
 
-/// Remove the installed add-on (takes effect at the next engine start).
+/// Remove the installed add-on (at the next engine start if it is in use).
 pub fn remove_cuda() -> std::io::Result<()> {
-    let dir = cuda_addon_dir();
-    if dir.exists() {
-        std::fs::remove_dir_all(dir)?;
+    remove_at(&cuda_addon_dir())
+}
+
+fn remove_at(dir: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_dir_all(beside(dir, "next"));
+    if !take_away(dir) {
+        std::fs::write(beside(dir, "remove"), b"")?;
     }
     Ok(())
 }
@@ -335,6 +406,23 @@ mod tests {
         assert!(!dir.exists());
         install_from(&url, &sha, &dir, noop, CancellationToken::new()).await.unwrap();
         assert!(has_cuda_runtime(&dir) && dir.join("addon.json").is_file());
+        assert!(!root.join("cuda-v1.zip.part").exists());
+
+        // a folder in use is left whole and handled at the next start (D-06)
+        #[cfg(windows)]
+        {
+            let used = std::fs::File::open(dir.join(CUDA_REQUIRED[0])).unwrap();
+            remove_at(&dir).unwrap();
+            assert!(has_cuda_runtime(&dir) && beside(&dir, "remove").exists());
+            std::fs::write(dir.join("mark"), b"old").unwrap();
+            place(&zp, &sha, &dir, crate::progress::noop(), CancellationToken::new()).await.unwrap();
+            assert!(dir.join("mark").exists() && beside(&dir, "next").exists() && !beside(&dir, "remove").exists());
+            drop(used);
+            apply_pending(&dir);
+            assert!(has_cuda_runtime(&dir) && !dir.join("mark").exists() && !beside(&dir, "next").exists());
+            remove_at(&dir).unwrap();
+            assert!(!dir.exists());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -67,6 +67,18 @@ pub struct EnsureResult {
     pub suggestions_by_song: std::collections::BTreeMap<String, usize>,
     /// requested ranges without video (not separated)
     pub no_video: Vec<Range>,
+    /// video and analysis audio were lined up without a confirmed match
+    pub align_uncertain: bool,
+}
+
+/// What may be missing at the very start or end of a broadcast: its audio and
+/// its playlist don't begin and end on the same millisecond (C-4).
+const EDGE_SEC: f64 = 0.5;
+
+/// `miss` without such slivers at `lo` / `hi`.
+pub(crate) fn without_edges(mut miss: Vec<Range>, lo: f64, hi: f64) -> Vec<Range> {
+    miss.retain(|m| m.1 - m.0 > EDGE_SEC || !(m.0 <= lo + 0.01 || m.1 >= hi - 0.01));
+    miss
 }
 
 fn grid(t: f64) -> i64 {
@@ -205,6 +217,7 @@ impl Engine {
         let lock = self.stems_lock(pid);
         let _g = lock.lock().await;
         let mut p = self.get(pid)?;
+        self.check_file(&p)?;
         // spans whose files are gone or cut short are separated again (C-5)
         let dir = self.store.dir(pid);
         let whole = |s: &StemSpan| {
@@ -220,25 +233,27 @@ impl Engine {
                 })
                 .await?;
         }
+        // talk an earlier run couldn't search (C-3)
+        if !p.talk_pending.is_empty() {
+            let (eng, pidc, ctxc) = (self.clone(), pid.to_string(), ctx.clone());
+            tokio::task::spawn_blocking(move || eng.search_talk(&pidc, &ctxc)).await??;
+        }
+        // a target too short to separate on its own takes some of its surroundings (C-16)
+        let targets: Vec<Range> = targets
+            .iter()
+            .map(|&(a, b)| if b - a < 1.0 { (((a + b) / 2.0 - 0.5).max(0.0), (a + b) / 2.0 + 0.5) } else { (a, b) })
+            .collect();
+        let targets = &targets[..];
         let have = self.video_have(pid)?;
         let mut res = EnsureResult { no_video: ranges::drop_short(ranges::subtract(targets, &have), 0.05), ..Default::default() };
         let done: Vec<Range> = p.stems.iter().map(|s| (s.start, s.end)).collect();
-        // contiguous video stretches the targets fall in
-        let stretches: Vec<(Range, Vec<Piece>)> = if is_local(&p) {
-            let src = p.source.as_ref().unwrap();
-            vec![((0.0, p.audio.as_ref().map(|a| a.duration).unwrap_or(src.duration)), vec![Piece::Local { file: PathBuf::from(&src.url), track: p.settings.audio_track }])]
-        } else {
-            self.with_ps(pid, |ps| {
-                let tl = ps.tl.clone();
-                ps.stretches().into_iter().filter_map(|(a, b, pcs)| tl.as_ref().map(|tl| ((tl.start(a), tl.end(b - 1)), pcs))).collect()
-            })?
-        };
+        let stretches = self.stretch_list(&p)?;
         let tl = self.with_ps(pid, |ps| ps.tl.clone()).ok().flatten();
         let mut checked: Vec<String> = Vec::new();
         for (crange, pieces) in stretches {
             let want = ranges::drop_short(ranges::intersect(targets, &[crange]), 0.5);
             for t in want.into_iter().flat_map(|t| split_target(t, MAX_SPAN_SEC - 2.0 * SPAN_OVERLAP, SPAN_OVERLAP)) {
-                if ranges::covers(&done, t, 0.01) {
+                if without_edges(ranges::drop_short(ranges::subtract(&[t], &done), 0.01), crange.0, crange.1).is_empty() {
                     // spans from before the QA-2 fix are checked again where a
                     // rendition changes inside them (R-10); others just get the new version
                     let olds: Vec<&StemSpan> = p.stems.iter().filter(|s| s.version < project::STEM_VERSION && s.start < t.1 && s.end > t.0).collect();
@@ -277,7 +292,77 @@ impl Engine {
             .await?;
         }
         res.separated = ranges::normalize(&res.separated);
+        res.align_uncertain = targets.iter().any(|&t| self.align_uncertain(&p, t));
         Ok(res)
+    }
+
+    /// Contiguous stretches of video (VOD range, its pieces).
+    fn stretch_list(&self, p: &Project) -> ApiResult<Vec<(Range, Vec<Piece>)>> {
+        if is_local(p) {
+            let src = p.source.as_ref().unwrap();
+            let end = p.audio.as_ref().map(|a| a.duration).unwrap_or(src.duration);
+            return Ok(vec![((0.0, end), vec![Piece::Local { file: PathBuf::from(&src.url), track: p.settings.audio_track }])]);
+        }
+        self.with_ps(&p.id, |ps| {
+            let tl = ps.tl.clone();
+            ps.stretches().into_iter().filter_map(|(a, b, pcs)| tl.as_ref().map(|tl| ((tl.start(a), tl.end(b - 1)), pcs))).collect()
+        })
+    }
+
+    /// The video's own sound of `[a, b)` as a stem-format WAV, without
+    /// separating anything (a song nothing is muted in, JB-21). Returns the
+    /// range written, on the sample grid. Blocking.
+    pub(crate) fn write_orig(&self, p: &Project, a: f64, b: f64, out: &Path, cancel: &CancellationToken) -> ApiResult<Range> {
+        let mid = (a + b) / 2.0;
+        let (r, pieces) = self
+            .stretch_list(p)?
+            .into_iter()
+            .find(|(r, _)| r.0 <= mid && mid < r.1)
+            .ok_or_else(|| ApiError::new("VIDEO_MISSING", "no video for this range").with_data(json!({ "ranges": [[a, b]] })))?;
+        let (g0, g1) = self.decode_grid(p, &pieces, (a.max(r.0), b.min(r.1)), out, cancel)?;
+        Ok((g0 as f64 / RATE, g1 as f64 / RATE))
+    }
+
+    /// Search the separated ranges of `talk_pending` for talk and turn it into
+    /// suggestions (per song). Not finding out is no reason to lose the
+    /// separation or stop an export: it stays pending for the next time. Blocking.
+    fn search_talk(&self, pid: &str, ctx: &JobCtx) -> ApiResult<std::collections::BTreeMap<String, usize>> {
+        let p = self.get(pid)?;
+        if !p.settings.suggest_mutes || p.talk_pending.is_empty() {
+            return Ok(Default::default());
+        }
+        let dir = self.store.dir(pid);
+        (ctx.progress)(Progress::note("talk", "find_talk", "finding talk in the new part"));
+        let (mut left, mut scanned, mut found) = (p.talk_pending.clone(), Vec::new(), Vec::new());
+        for s in &p.stems {
+            let part = ranges::intersect(&left, &[(s.start, s.end)]);
+            if part.is_empty() {
+                continue;
+            }
+            match self.find_talk(&p, &dir, s, &part, &ctx.cancel) {
+                Ok(t) => found.extend(t),
+                Err(e) if e.code == "CANCELLED" => return Err(e),
+                Err(e) => {
+                    tracing::warn!("{pid}: finding talk: {e}");
+                    (ctx.progress)(Progress::note("talk", "talk_failed", format!("finding talk failed: {e}")));
+                    continue;
+                }
+            }
+            left = ranges::subtract(&left, &part);
+            scanned.extend(part);
+        }
+        let mut added = std::collections::BTreeMap::new();
+        if !scanned.is_empty() {
+            let found = ranges::normalize(&found);
+            tokio::runtime::Handle::current().block_on(self.mutate(pid, |p| {
+                p.talk = ranges::union(&p.talk, &found);
+                p.talk_scanned = ranges::union(&p.talk_scanned, &scanned);
+                p.talk_pending = ranges::subtract(&p.talk_pending, &scanned);
+                added = add_suggestions(p, &found);
+                Ok(())
+            }))?;
+        }
+        Ok(added)
     }
 
     /// Separate the missing parts of `t` (inside stretch `crange` = `pieces`). Blocking.
@@ -503,36 +588,22 @@ impl Engine {
             created_at: project::now(),
             version: crate::project::STEM_VERSION,
         };
-        std::mem::forget(cleanup);
         res.separated = missing.clone();
         res.spans.push(id.clone());
 
-        // 5) talk in parts never searched before → suggestions
+        // 5) keep the separation first (C-3), then look for talk in parts never
+        //    searched before → suggestions
         let scan = if p.settings.suggest_mutes { ranges::subtract(&missing, &p.talk_scanned) } else { Vec::new() };
-        let talk_new = if scan.is_empty() {
-            Vec::new()
-        } else {
-            (ctx.progress)(Progress::note("talk", "find_talk", "finding talk in the new part"));
-            self.find_talk(&p, &dir, &span, &scan, &ctx.cancel)?
-        };
-
         let old_ids: Vec<String> = olds.iter().map(|s| s.id.clone()).collect();
-        let mut added = std::collections::BTreeMap::new();
         let rt = tokio::runtime::Handle::current();
-        let span_c = span.clone();
         rt.block_on(self.mutate(pid, |p| {
             p.stems.retain(|s| !old_ids.contains(&s.id));
-            p.stems.push(span_c);
+            p.stems.push(span);
             p.stems.sort_by(|a, b| a.start.total_cmp(&b.start));
-            if !scan.is_empty() {
-                p.talk = ranges::union(&p.talk, &talk_new);
-                p.talk_scanned = ranges::union(&p.talk_scanned, &scan);
-                added = add_suggestions(p, &talk_new);
-            }
+            p.talk_pending = ranges::union(&p.talk_pending, &scan);
             Ok(())
         }))?;
-        res.suggestions = added.values().sum();
-        res.suggestions_by_song = added;
+        std::mem::forget(cleanup);
         // the old spans' files (folders under stems/ only; adopted clip folders keep their video)
         for s in &olds {
             for f in ["orig.wav", "vocals.wav", "orig.peaks", "vocals.peaks"] {
@@ -542,6 +613,9 @@ impl Engine {
                 let _ = std::fs::remove_dir(dir.join(&s.dir));
             }
         }
+        let added = self.search_talk(pid, ctx)?;
+        res.suggestions = added.values().sum();
+        res.suggestions_by_song = added;
         Ok(res)
     }
 
@@ -575,7 +649,7 @@ impl Engine {
             }
         }
         let (gs, ge) = (grid(d.0), grid(d.1));
-        let mut w = GridWriter::new(out)?;
+        let mut w = GridWriter::new(out, (ge - gs).max(0) as u64)?;
         let mut buf = vec![0f32; 1 << 16];
         for grp in &groups {
             if w.pos.is_some_and(|x| x >= ge) {
@@ -639,8 +713,11 @@ impl Engine {
     pub(crate) fn separate_wav_fallback(&self, input: &Path, out: &Path, progress: &ProgressFn, cancel: &CancellationToken) -> ApiResult<u64> {
         use crate::ml::separator::{SeparateError, Separator};
         use crate::stems::StemError;
-        let mut slot = self.separator.lk();
-        let mut freed = false;
+        let mut slot = super::lock_or_cancel(&self.separator, cancel)?;
+        if slot.as_ref().is_some_and(|s| s.device == crate::ml::runtime::Device::Cpu) && !self.cfg.prefer_cpu && crate::ml::runtime::gpu_worth_retrying() {
+            *slot = None;
+        }
+        let (mut freed, mut reopened) = (false, false);
         loop {
             if slot.is_none() {
                 *slot = Some(Separator::open(&self.cfg.models_dir, ModelSpec::voc_ft(), self.cfg.prefer_cpu)?);
@@ -655,6 +732,22 @@ impl Engine {
                 Err(StemError::Separate(SeparateError::OutOfMemory)) => {
                     *slot = None;
                     progress(Progress::note("separate", "gpu_out_of_memory", "GPU out of memory; separating on the CPU"));
+                    let mut cpu = Separator::open(&self.cfg.models_dir, ModelSpec::voc_ft(), true)?;
+                    return Ok(crate::stems::separate_wav(input, out, &mut cpu, progress, cancel)?);
+                }
+                // a session broken by a driver restart or sleep never works
+                // again: open a new one, then use the CPU (C-8)
+                Err(StemError::Separate(SeparateError::Model(e))) if !reopened => {
+                    reopened = true;
+                    tracing::warn!("separation failed ({e}); opening the model again");
+                    *slot = None;
+                }
+                Err(StemError::Separate(SeparateError::Model(e))) => {
+                    let gpu = slot.take().is_some_and(|s| s.device != crate::ml::runtime::Device::Cpu);
+                    if !gpu {
+                        return Err(StemError::Separate(SeparateError::Model(e)).into());
+                    }
+                    progress(Progress::note("separate", "gpu_failed", format!("the GPU keeps failing ({e}); separating on the CPU")));
                     let mut cpu = Separator::open(&self.cfg.models_dir, ModelSpec::voc_ft(), true)?;
                     return Ok(crate::stems::separate_wav(input, out, &mut cpu, progress, cancel)?);
                 }
@@ -677,13 +770,11 @@ impl Engine {
             }
             let section = Some((sa - span.start, sb - sa));
             let songs_rel: Vec<Range> = songs.iter().map(|&(x, y)| (x - sa, y - sa)).collect();
-            let regs = {
-                let mut slot = self.tagger.lk();
-                let tagger = self.tagger(&mut slot)?;
+            let (v, m) = self.with_tagger(cancel, |tagger| {
                 let v = talk::probs_of_file(tagger, &dir.join(span.file("vocals.wav")), section, cancel)?;
-                let m = talk::probs_of_file(tagger, &dir.join(span.file("orig.wav")), section, cancel)?;
-                talk::talk_regions(&v, &m, &songs_rel, &tp)
-            };
+                Ok((v, talk::probs_of_file(tagger, &dir.join(span.file("orig.wav")), section, cancel)?))
+            })?;
+            let regs = talk::talk_regions(&v, &m, &songs_rel, &tp);
             let regs = talk::refine_edges(&regs, &dir.join(span.file("vocals.wav")), section, &tp)?;
             let vod: Vec<Range> = regs.iter().map(|&(x, y)| (x + sa, y + sa)).collect();
             out.extend(ranges::drop_short(ranges::intersect(&vod, &[(a, b)]), 0.3));
@@ -696,7 +787,8 @@ impl Engine {
     /// missing ranges when not fully separated. Blocking.
     pub(crate) fn read_stems(&self, p: &Project, a: f64, b: f64) -> ApiResult<(Vec<f32>, Vec<f32>)> {
         let have: Vec<Range> = p.stems.iter().map(|s| (s.start, s.end)).collect();
-        let miss = ranges::drop_short(ranges::subtract(&[(a, b)], &have), 1.0 / RATE);
+        // a few ms the broadcast itself doesn't have stay silent (C-4)
+        let miss = without_edges(ranges::drop_short(ranges::subtract(&[(a, b)], &have), 1.0 / RATE), 0.0, self.vod_end(p));
         if !miss.is_empty() {
             return Err(ApiError::new("PRECONDITION", "these ranges aren't separated yet").with_data(json!({ "ranges": miss })));
         }
@@ -732,6 +824,36 @@ impl Engine {
             filled = filled.max(s1);
         }
         Ok((orig, voc))
+    }
+}
+
+impl Engine {
+    /// Where the broadcast ends (s), by the analysis audio's timeline.
+    pub(crate) fn vod_end(&self, p: &Project) -> f64 {
+        let tl = self.with_ps(&p.id, |ps| ps.tl.as_ref().map(|t| t.duration())).ok().flatten();
+        tl.or(p.audio.as_ref().map(|a| a.duration)).unwrap_or(f64::MAX)
+    }
+
+    /// [`Engine::read_stems`] of `[a, b)` written as two WAVs, half a minute at
+    /// a time (an hour of both is 2.7 GB, C-9). Blocking.
+    pub(crate) fn write_stems(&self, p: &Project, a: f64, b: f64, orig: &Path, vocals: &Path, cancel: &CancellationToken) -> ApiResult<()> {
+        let frames = (grid(b) - grid(a)).max(0) as u64;
+        let mut ow = wav::WavWriter::create_for(orig, STEM_RATE, 2, frames)?;
+        let mut vw = wav::WavWriter::create_for(vocals, STEM_RATE, 2, frames)?;
+        let mut t = a;
+        while t < b {
+            if cancel.is_cancelled() {
+                return Err(ApiError::new("CANCELLED", "cancelled"));
+            }
+            let e = (t + 30.0).min(b);
+            let (o, v) = self.read_stems(p, t, e)?;
+            ow.write(&o)?;
+            vw.write(&v)?;
+            t = e;
+        }
+        ow.finish()?;
+        vw.finish()?;
+        Ok(())
     }
 }
 
@@ -832,8 +954,8 @@ struct GridWriter {
 const FADE: usize = 240;
 
 impl GridWriter {
-    fn new(out: &Path) -> std::io::Result<Self> {
-        Ok(Self { w: wav::WavWriter::create(out, STEM_RATE, 2)?, start: None, pos: None, tail: Vec::new() })
+    fn new(out: &Path, frames: u64) -> std::io::Result<Self> {
+        Ok(Self { w: wav::WavWriter::create_for(out, STEM_RATE, 2, frames)?, start: None, pos: None, tail: Vec::new() })
     }
 
     fn put(&mut self, at: i64, x: &[f32], new_piece: bool) -> std::io::Result<()> {

@@ -16,4 +16,11 @@ in_t: number, loudness: LoudnessReport | null,
  * (orig − vocals can exceed full scale); None = untouched. Only without
  * loudness normalisation, which has its own true-peak ceiling.
  */
-clip_guard_db: number | null, elapsed_sec: number, };
+clip_guard_db: number | null, 
+/**
+ * what the user should know about this file: `loudness_failed` (asked to
+ * normalise, but the loudness couldn't be measured), `copy_reencoded` (no
+ * keyframe to cut at, so the video was re-encoded), `align_uncertain`
+ * (sound and picture were lined up without a confirmed match)
+ */
+warnings: Array<string>, elapsed_sec: number, };

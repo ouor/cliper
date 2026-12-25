@@ -13,7 +13,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -115,8 +115,20 @@ async fn extract_ranged_inner(http: &Http, url: &str, tid: u32, head: u64, warm:
         if total.is_some() {
             seg_size = total;
         }
-        let Some(m) = mp4::find_box(&win, &[b"moof"], 0, win.len()) else { break };
+        let Some(m) = mp4::find_moof(&win) else {
+            // after the last fragment: done; no fragment at all: read it whole
+            if base == 0 {
+                return Ok(None);
+            }
+            break;
+        };
         if m.end() > win.len() {
+            if m.size > 16 << 20 {
+                return Ok(None);
+            }
+            if let Some(have) = seg_size.filter(|&s| base + m.end() as u64 > s) {
+                return Err(NetError::Truncated { have, need: base + m.end() as u64, url: crate::http::redact(url) });
+            }
             // moof truncated → fetch the rest of it
             let (extra, _) = http
                 .get_range(url, base + win.len() as u64, base + m.end() as u64 - 1, retries)
@@ -245,6 +257,26 @@ fn silent_frame(cfg: &AudioConfig) -> Result<Vec<u8>, ExtractError> {
     frames.get(frames.len() / 2).cloned().ok_or_else(|| fmt_err("could not encode a silent AAC frame"))
 }
 
+/// How long a dropped connection is waited out before the job fails (B-11).
+const OFFLINE_LIMIT: Duration = Duration::from_secs(600);
+/// First wait; doubles up to a minute.
+const OFFLINE_WAIT: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(5) };
+
+/// Tries for a segment's last copy.
+const LAST_TRIES: u32 = if cfg!(test) { 1 } else { 8 };
+
+/// AAC frames a segment of `dur` seconds holds.
+fn expected_frames(dur: f64, sample_rate: u32) -> usize {
+    (dur * sample_rate as f64 / 1024.0).round() as usize
+}
+
+/// Clearly fewer frames than the playlist says: part of the segment is missing
+/// (audio and playlist boundaries differ by a few frames at most, B-8 / B-16).
+fn too_short(frames: usize, dur: f64, sample_rate: u32) -> bool {
+    let want = expected_frames(dur, sample_rate);
+    frames + ((sample_rate as usize / 2) / 1024).max(1) < want || (frames == 0 && want > 0)
+}
+
 /// Options for [`extract_audio`].
 #[derive(Debug, Clone, Default)]
 pub struct ExtractOptions {
@@ -350,39 +382,78 @@ pub async fn extract_audio(
         let cancel = cancel.clone();
         let fetched_total = fetched_total.clone();
         let pd_job = pd.cloned().zip(pd_split.clone()).map(|(p, sp)| (p, sp[idx], sp[idx + 1]));
+        let dur = pl.durations[idx];
+        let progress = progress.clone();
         async move {
-            if cancel.is_cancelled() {
-                return Err(ExtractError::Cancelled(Cancelled));
-            }
-            let mut last_err = None;
-            // progressive MP4 first; on failure the TS segment itself (same split)
-            if let Some((p, k0, k1)) = &pd_job {
-                match extract_progressive(&http, p, *k0, *k1, 3).await {
-                    Ok((frames, fetched, seg_size)) => {
-                        fetched_total.fetch_add(fetched, Ordering::Relaxed);
-                        return Ok(SegOut { frames, fetched, seg_size, tier: 0, cfg });
-                    }
-                    Err(e) => last_err = Some(e),
+            let mut down: Option<(Instant, Duration)> = None;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(ExtractError::Cancelled(Cancelled));
                 }
-            }
-            let tier0 = usize::from(pd_job.is_some());
-            for (tier, (u, (tid, tcfg))) in urls.iter().enumerate() {
-                // fail fast on a variant with a fallback behind it (a CDN-truncated
-                // copy never heals via retry); full retry budget only on the last.
-                let retries = if tier + 1 == urls.len() { 8 } else { 1 };
-                let r = if is_ts { extract_ts(&http, u, retries).await } else { extract_ranged(&http, u, *tid, head, warm, retries).await };
-                match r {
-                    Ok((frames, fetched, seg_size)) if !frames.is_empty() || tier + 1 == urls.len() => {
-                        fetched_total.fetch_add(fetched, Ordering::Relaxed);
-                        return Ok(SegOut { frames, fetched, seg_size, tier: tier + tier0, cfg: *tcfg });
+                let mut last_err = None;
+                // what a tier returned although part of it is missing
+                let mut partial: Option<SegOut> = None;
+                let mut keep = |s: SegOut| {
+                    if partial.as_ref().is_none_or(|p| p.frames.len() < s.frames.len()) {
+                        partial = Some(s);
                     }
-                    Ok(_) => {
-                        last_err = Some(NetError::Truncated { have: 0, need: 0, url: crate::http::redact(u) });
+                };
+                // progressive MP4 first; on failure the TS segment itself (same split)
+                if let Some((p, k0, k1)) = &pd_job {
+                    match extract_progressive(&http, p, *k0, *k1, 3).await {
+                        Ok((frames, fetched, seg_size)) => {
+                            fetched_total.fetch_add(fetched, Ordering::Relaxed);
+                            let out = SegOut { frames, fetched, seg_size, tier: 0, cfg };
+                            if !too_short(out.frames.len(), dur, cfg.sample_rate()) {
+                                return Ok(out);
+                            }
+                            keep(out);
+                        }
+                        Err(e) => last_err = Some(e),
                     }
-                    Err(e) => last_err = Some(e),
                 }
+                let tier0 = usize::from(pd_job.is_some());
+                // the last copy is read once more when it came back short
+                for (tier, (u, (tid, tcfg))) in urls.iter().enumerate().chain(urls.iter().enumerate().next_back()) {
+                    // fail fast on a variant with a fallback behind it (a CDN-truncated
+                    // copy never heals via retry); full retry budget only on the last.
+                    let last = tier + 1 == urls.len();
+                    let retries = if last { LAST_TRIES } else { 1 };
+                    let r = if is_ts { extract_ts(&http, u, retries).await } else { extract_ranged(&http, u, *tid, head, warm, retries).await };
+                    match r {
+                        Ok((frames, fetched, seg_size)) => {
+                            fetched_total.fetch_add(fetched, Ordering::Relaxed);
+                            let out = SegOut { frames, fetched, seg_size, tier: tier + tier0, cfg: *tcfg };
+                            if !too_short(out.frames.len(), dur, tcfg.sample_rate()) {
+                                return Ok(out);
+                            }
+                            keep(out);
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            if last {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // the network went away: wait for it instead of throwing the
+                // whole download away
+                if last_err.as_ref().is_some_and(NetError::no_network) {
+                    let (since, wait) = down.unwrap_or((Instant::now(), OFFLINE_WAIT));
+                    if since.elapsed() < OFFLINE_LIMIT {
+                        progress(Progress::note("audio.fetch", "offline_wait", format!("network down; trying again in {:.0} s", wait.as_secs_f64())));
+                        down = Some((since, (wait * 2).min(Duration::from_secs(60))));
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                }
+                // no copy is complete: the longest one, filled up with silence below
+                if let Some(p) = partial {
+                    return Ok(p);
+                }
+                return Err(ExtractError::Net(last_err.expect("a tier ended without a result")));
             }
-            Err(ExtractError::Net(last_err.unwrap()))
         }
     });
 
@@ -400,25 +471,26 @@ pub async fn extract_audio(
         };
         let Some(seg) = next else { break };
         let mut seg = seg?;
-        if seg.frames.is_empty() {
-            // A segment without audio (parse failure, no AAC track) must still
-            // take its EXTINF duration on the analysis timeline, or every later
-            // time shifts: fill it with silent AAC frames.
-            let dur = pl.durations[first + frames_per_seg.len()];
-            let count = (dur * seg.cfg.sample_rate() as f64 / 1024.0).round() as usize;
-            if count > 0 {
+        let dur = pl.durations[first + frames_per_seg.len()];
+        if too_short(seg.frames.len(), dur, seg.cfg.sample_rate()) {
+            // A segment without audio (parse failure, no AAC track, cut short on
+            // the CDN) must still take its EXTINF duration on the analysis
+            // timeline, or every later time shifts: fill it with silent AAC frames.
+            let count = expected_frames(dur, seg.cfg.sample_rate()) - seg.frames.len();
+            {
                 if silent_au.is_none() {
                     let c = seg.cfg;
                     silent_au = Some(tokio::task::spawn_blocking(move || silent_frame(&c)).await.map_err(|e| fmt_err(e.to_string()))??);
                 }
                 let au = silent_au.clone().unwrap();
-                seg.frames = if is_ts {
+                let au = if is_ts {
                     let mut f = seg.cfg.adts_header(au.len()).to_vec();
                     f.extend_from_slice(&au);
-                    vec![f; count]
+                    f
                 } else {
-                    vec![au; count]
+                    au
                 };
+                seg.frames.extend(std::iter::repeat_n(au, count));
                 silent_segments += 1;
             }
         }
@@ -447,7 +519,7 @@ pub async fn extract_audio(
     file.flush().await?;
     if silent_segments > 0 {
         progress(
-            Progress::note("audio.fetch", "silent_segments", format!("{silent_segments} segment(s) had no audio and were filled with silence"))
+            Progress::note("audio.fetch", "silent_segments", format!("{silent_segments} segment(s) lacked audio and were filled with silence"))
                 .arg("count", silent_segments),
         );
     }
@@ -474,6 +546,84 @@ pub async fn extract_audio(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn short_segments() {
+        // 4 s at 48 kHz = 187.5 frames: boundary jitter is fine, half a second isn't
+        assert!(!too_short(187, 4.0, 48000) && !too_short(170, 4.0, 48000));
+        assert!(too_short(160, 4.0, 48000) && too_short(0, 4.0, 48000) && too_short(0, 0.2, 48000));
+        assert!(!too_short(0, 0.0, 48000));
+    }
+
+    /// B-11: the network goes away for a while; B-8: one copy lacks its second half.
+    #[tokio::test]
+    async fn waits_for_the_network_and_fills_a_short_segment() {
+        use crate::hls::m3u8::MediaPlaylist;
+        let mk = |sec: &str| {
+            let mut c = crate::audio::ffmpeg::command();
+            c.args(["-f", "lavfi", "-i", "sine=r=48000", "-t", sec, "-c:a", "aac", "-f", "mpegts", "-"]);
+            c.output().unwrap().stdout
+        };
+        let (whole, half) = (mk("4"), mk("2"));
+        // a port nobody listens on yet
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let l = tokio::net::TcpListener::bind(addr).await.unwrap();
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut req = [0u8; 2048];
+                let n = s.read(&mut req).await.unwrap_or(0);
+                let b = if req[..n].windows(5).any(|w| w == b"/half") { &half } else { &whole };
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len()).as_bytes()).await;
+                let _ = s.write_all(b).await;
+            }
+        });
+        let pl = MediaPlaylist {
+            init_url: None,
+            segments: vec![format!("http://{addr}/a"), format!("http://{addr}/half"), format!("http://{addr}/b")],
+            durations: vec![4.0; 3],
+        };
+        let config = AudioConfig { aot: 2, freq_index: 3, channels: 1 };
+        let info: crate::source::SourceInfo = serde_json::from_value(serde_json::json!({
+            "platform": "chzzk", "video_id": "1", "url": "", "title": "", "channel": "", "duration": 12.0, "container": "ts",
+            "variants": [], "audio_variant": 0, "notes": [],
+            "catalog": { "type": null, "channel": { "id": null, "name": null, "extra_id": null }, "published_at": null, "category": null, "tags": [], "thumbnail": null, "adult": null, "view_count": null }
+        }))
+        .unwrap();
+        let http = Http::new(&[], None);
+        let src = Source {
+            info,
+            playlist: pl,
+            init: Vec::new(),
+            audio_fallbacks: Vec::new(),
+            token_query: None,
+            head_hint: 0,
+            warm_head: false,
+            default_workers: 2,
+            // the AAC config comes from here, so nothing is fetched before the
+            // segment tasks; its (empty) sample table falls back to the TS
+            progressive: Some(Progressive {
+                url: format!("http://{addr}/mp4"),
+                size: 0,
+                audio: Arc::new(mp4::ProgressiveAudio { config, samples: Vec::new(), skip: 0 }),
+            }),
+            raw: serde_json::Value::Null,
+            http,
+        };
+        let out = std::env::temp_dir().join(format!("cliper-extract-{}.aac", std::process::id()));
+        let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let n2 = notes.clone();
+        let progress: ProgressFn = Arc::new(move |p: Progress| n2.lock().unwrap().extend(p.note.map(|n| n.code)));
+        let r = extract_audio(&src, &out, &ExtractOptions::default(), progress, CancellationToken::new()).await.unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert!(r.index.frames.iter().all(|&f| (170..=205).contains(&f)), "{:?}", r.index.frames);
+        let notes = notes.lock().unwrap();
+        assert!(notes.iter().any(|n| n == "offline_wait") && notes.iter().any(|n| n == "silent_segments"), "{notes:?}");
+    }
+
     #[test]
     fn progressive_split_matches_ts() {
         // chzzk 15580393 (4 s segments, 2048 priming samples): TS demux gave 187, 187, 188, …

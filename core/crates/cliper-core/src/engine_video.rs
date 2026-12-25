@@ -278,6 +278,13 @@ impl Engine {
         let mut st = self.video.st.lk();
         if let Some(old) = st.projects.remove(pid) {
             fresh.fetching = old.fetching;
+            // requested between the save above and this swap (B-20)
+            for r in old.idx.requests {
+                if !fresh.idx.requests.iter().any(|x| x.id == r.id) && old.idx_dirty {
+                    fresh.idx.requests.push(r);
+                    fresh.idx_dirty = true;
+                }
+            }
         }
         st.projects.insert(pid.to_string(), fresh);
         drop(st);
@@ -540,6 +547,66 @@ impl Engine {
         Ok(Some(self.video_fetch(pid, FetchArgs { ranges: Some(orphan), reason: Some("retry".into()), ..Default::default() })?))
     }
 
+    /// The video at `t` doesn't play (damaged on disk): fetch the part around
+    /// it again (E-19). Nothing is deleted unless the replay still opens.
+    pub async fn video_refetch(self: &Arc<Self>, pid: &str, t: f64) -> ApiResult<Option<FetchPlan>> {
+        let p = self.get(pid)?;
+        if let Some(j) = self.jobs.lk().values().find(|j| j.info.project_id == pid) {
+            return Err(ApiError::new("BUSY", format!("{} is running for {pid}", j.info.kind)));
+        }
+        let lock = self.video.view_locks.lk().entry(pid.to_string()).or_default().clone();
+        let _g = lock.lock().await;
+        if is_local(&p) {
+            // the recording itself is never touched: cut its preview again
+            self.drop_views(pid);
+            return Ok(None);
+        }
+        let v = self.vod_check(pid).await?;
+        match v.status {
+            VodState::Alive => {}
+            VodState::Gone => return Err(ApiError::new("VOD_GONE", "the replay is no longer available")),
+            VodState::Unknown => return Err(ApiError::new(v.code.as_deref().unwrap_or("NETWORK"), "the replay can't be checked now")),
+        }
+        let gone = self.drop_segments_at(pid, t)?;
+        Ok(Some(self.video_fetch(pid, FetchArgs { ranges: Some(gone), priority: Some(Priority::Now), reason: Some("retry".into()), ..Default::default() })?))
+    }
+
+    /// Delete the downloaded segments within 10 s of `t` and the views; returns their ranges.
+    pub(crate) fn drop_segments_at(&self, pid: &str, t: f64) -> ApiResult<Vec<Range>> {
+        let ranges = self.with_ps(pid, |ps| -> ApiResult<Vec<Range>> {
+            if ps.vod_gone {
+                return Err(ApiError::new("VOD_GONE", "the replay is no longer available"));
+            }
+            if ps.dropping {
+                return Err(ApiError::new("VIDEO_BUSY", "this project's media is being cleaned up; try again in a moment"));
+            }
+            let tl = ps.tl.clone().ok_or_else(|| precondition("fetch the audio first"))?;
+            let mut out = Vec::new();
+            for i in tl.segments_in(&[((t - 10.0).max(0.0), t + 10.0)], 0.0) {
+                let Some(HaveKind::Raw(v)) = ps.have.get(&i).map(|h| h.kind) else { continue };
+                std::fs::remove_file(store::segment_path(&ps.dir, v, i, ps.container))?;
+                ps.have.remove(&i);
+                ps.idx.probes.remove(&format!("v{v}:{i}"));
+                out.push(i);
+            }
+            if out.is_empty() {
+                return Err(precondition("no downloaded video here that can be fetched again"));
+            }
+            ps.idx_dirty = true;
+            ps.dirty = true;
+            Ok(tl
+                .ranges_of(out)
+                .into_iter()
+                .map(|(a, b)| {
+                    let m = (2.0 * EDGE_EPS).min((b - a) / 4.0);
+                    (a + m, b - m)
+                })
+                .collect())
+        })??;
+        self.drop_views(pid);
+        Ok(ranges)
+    }
+
     /// Pause / resume every video download of the app (persisted).
     pub fn video_pause(&self, paused: bool) -> ApiResult<()> {
         self.video.paused.store(paused, Ordering::Relaxed);
@@ -571,7 +638,25 @@ impl Engine {
             let Ok(idx) = VideoIndex::load(&self.store.dir(&id)) else { continue };
             if !idx.requests.is_empty() {
                 tracing::info!("resuming {} video request(s) of {id}", idx.requests.len());
-                let _ = self.with_ps(&id, |_| ());
+                // the engine stopped right after a request's last segment: end
+                // it now, no download will come to do it (B-18)
+                let done = self
+                    .with_ps(&id, |ps| {
+                        if ps.tl.is_none() {
+                            return Vec::new();
+                        }
+                        let (fin, keep): (Vec<FetchRequest>, Vec<FetchRequest>) = std::mem::take(&mut ps.idx.requests).into_iter().partition(|r| ps.finished(r));
+                        ps.idx.requests = keep;
+                        fin
+                    })
+                    .unwrap_or_default();
+                if !done.is_empty() {
+                    let _ = self.with_ps(&id, |ps| ps.idx_dirty = true);
+                    self.save_index(&id);
+                }
+                for r in &done {
+                    self.process_request(&id, r);
+                }
             }
             if !idx.pending_process.is_empty() || !idx.processing.is_empty() {
                 let _ = self.with_ps(&id, |ps| ps.idx.pending_process = crate::ranges::union(&ps.idx.pending_process, &std::mem::take(&mut ps.idx.processing)));
@@ -814,7 +899,9 @@ impl Engine {
                             Container::Fmp4 => crate::hls::video_fetch::fmp4_complete(&bytes),
                             Container::Ts => !bytes.is_empty() && bytes[0] == 0x47 && bytes.len() % 188 == 0,
                         };
-                        if !ok && container == Container::Fmp4 {
+                        // TS that starts right but stops mid-packet is a truncated copy too (B-19)
+                        let truncated = container == Container::Fmp4 || bytes.first() == Some(&0x47);
+                        if !ok && truncated {
                             tracing::warn!("{pid}: segment {i} of rendition {} is truncated on the CDN; trying a lower one", r_key(&src, vv));
                             skipped.push(vv);
                             continue;
@@ -860,6 +947,22 @@ impl Engine {
         }
     }
 
+    /// Queue the separation a finished request asked for.
+    fn process_request(self: &Arc<Self>, pid: &str, r: &FetchRequest) {
+        if !r.process {
+            return;
+        }
+        let mut rs = r.ranges.clone();
+        if let Ok(p) = self.get(pid) {
+            for id in &r.song_ids {
+                if let Some(s) = p.song(id) {
+                    rs.push(s.with_margins(&p.settings));
+                }
+            }
+        }
+        self.queue_process(pid, ranges::normalize(&rs));
+    }
+
     fn segment_done(self: &Arc<Self>, pid: &str, i: usize, r: Result<(usize, u64), SegErr>) {
         let mut done: Vec<(FetchRequest, bool, Vec<Range>, Option<String>)> = Vec::new();
         let mut gone = None;
@@ -893,12 +996,13 @@ impl Engine {
                 _ => {}
             }
             if let Some(ps) = st.projects.get_mut(pid) {
-                ps.fetching.remove(&i);
+                let asked = ps.fetching.remove(&i).map(|(v, _)| v);
                 ps.dirty = true;
                 match r {
                     Ok((v, bytes)) => {
                         ps.have.insert(i, Have { kind: HaveKind::Raw(v), bytes });
-                        if ps.idx.failed.remove(&i).is_some() {
+                        let changed = if asked.is_some_and(|a| a != v) { ps.idx.substitutes.insert(i) } else { ps.idx.substitutes.remove(&i) };
+                        if ps.idx.failed.remove(&i).is_some() || changed {
                             ps.idx_dirty = true;
                         }
                         fetched_sec = ps.tl.as_ref().map(|t| t.dur(i)).unwrap_or(0.0);
@@ -962,17 +1066,7 @@ impl Engine {
                 code,
             });
             // separate what arrived, even if some segments failed (R-14)
-            if r.process {
-                let mut rs = r.ranges.clone();
-                if let Ok(p) = self.get(pid) {
-                    for id in &r.song_ids {
-                        if let Some(s) = p.song(id) {
-                            rs.push(s.with_margins(&p.settings));
-                        }
-                    }
-                }
-                self.queue_process(pid, ranges::normalize(&rs));
-            }
+            self.process_request(pid, &r);
         }
         if let Some(msg) = gone {
             let eng = self.clone();
@@ -1096,6 +1190,72 @@ impl Engine {
         Ok(a)
     }
 
+    /// `m` for a piece of rendition `v` that starts at segment `first`. A
+    /// broadcast that dropped out restarts its media clock somewhere else: when
+    /// the clock at `first` isn't where the one measured `m` puts it, it is
+    /// measured again there (B-10). Blocking.
+    pub(crate) fn align_at(&self, pid: &str, v: usize, first: usize) -> ApiResult<Align> {
+        /// segment starts wobble by a few audio frames, never this much
+        const JUMP: f64 = 0.5;
+        let a = self.align_raw(pid, v)?;
+        let pr = self.probe_raw(pid, v, first)?;
+        let key = format!("v{v}@{first}");
+        let (dir, container, tl, cached, last) = self.with_ps(pid, |ps| {
+            let last = ps.stretches().into_iter().flat_map(|(_, _, pcs)| pcs).find_map(|pc| match pc {
+                Piece::Raw { variant, first: f, last } if variant == v && (f..last).contains(&first) => Some(last),
+                _ => None,
+            });
+            (ps.dir.clone(), ps.container, ps.tl.clone(), ps.idx.align.get(&key).cloned(), last)
+        })?;
+        let tl = tl.ok_or_else(|| precondition("fetch the audio first"))?;
+        let jump = pr.audio_start - tl.start(first) - a.predicted;
+        if jump.abs() < JUMP {
+            return Ok(a);
+        }
+        let p = self.get(pid)?;
+        let audio_ok = p.audio.as_ref().is_some_and(|x| !x.dropped);
+        if let Some(c) = cached.filter(|c| c.ok || !audio_ok) {
+            return Ok(c);
+        }
+        let predicted = a.m + jump;
+        let b = if audio_ok {
+            let pieces = [Piece::Raw { variant: v, first, last: last.unwrap_or(first + 1).min(first + 40) }];
+            let src = self.analysis_source(&p)?;
+            measure_m(&dir, container, &pieces, pr.audio_start, predicted, first, |s, d| src.decode(s, d, 8000, 1))
+        } else {
+            Align { m: predicted, method: "predicted".into(), corr: 0.0, predicted, ok: false, at_segment: first }
+        };
+        tracing::warn!("{pid}: the media clock of rendition {v} jumps {jump:+.2} s by segment {first}; m={:.4} there ({}, corr {:.2})", b.m, b.method, b.corr);
+        self.with_ps(pid, |ps| {
+            ps.idx.align.insert(key, b.clone());
+            ps.idx_dirty = true;
+        })?;
+        Ok(b)
+    }
+
+    /// Is the video inside `r` placed by a guess: the comparison with the
+    /// analysis audio failed (silence, other audio)?
+    pub(crate) fn align_uncertain(&self, p: &Project, r: Range) -> bool {
+        if p.audio.as_ref().is_none_or(|a| a.dropped) {
+            return false;
+        }
+        self.with_ps(&p.id, |ps| {
+            if ps.local {
+                return ps.idx.align.get("local").is_some_and(|a| !a.ok);
+            }
+            let Some(tl) = ps.tl.as_ref() else { return false };
+            let segs = tl.segments_for(r.0, r.1, 0.0);
+            ps.stretches().into_iter().flat_map(|(_, _, pcs)| pcs).any(|pc| match pc {
+                Piece::Raw { variant, first, last } if first < segs.end && last > segs.start => {
+                    let near = (first.max(segs.start.saturating_sub(1))..=segs.start).find_map(|i| ps.idx.align.get(&format!("v{variant}@{i}")));
+                    near.or_else(|| ps.idx.align.get(&format!("v{variant}"))).is_some_and(|a| !a.ok)
+                }
+                _ => false,
+            })
+        })
+        .unwrap_or(false)
+    }
+
     /// `m` of the local recording (`vod = file time − m`). Blocking.
     pub(crate) fn align_local(&self, p: &Project) -> ApiResult<Align> {
         if let Some(a) = self.with_ps(&p.id, |ps| ps.idx.align.get("local").cloned())? {
@@ -1118,7 +1278,7 @@ impl Engine {
     /// VOD time of decoded sample 0 of a stretch starting with `piece`. Blocking.
     pub(crate) fn decode_origin(&self, p: &Project, piece: &Piece) -> ApiResult<f64> {
         Ok(match piece {
-            Piece::Raw { variant, first, .. } => self.probe_raw(&p.id, *variant, *first)?.audio_start - self.align_raw(&p.id, *variant)?.m,
+            Piece::Raw { variant, first, .. } => self.probe_raw(&p.id, *variant, *first)?.audio_start - self.align_at(&p.id, *variant, *first)?.m,
             Piece::Legacy { file, origin, .. } => {
                 // the adopted stems put file t on the grid at round(origin·rate):
                 // round the same way so the fresh decode lands on the same samples
@@ -1148,6 +1308,7 @@ impl Engine {
         let pid = &p.id;
         let missing = || ApiError::new("VIDEO_MISSING", format!("no video at {t:.1} s")).with_data(json!({ "ranges": [[t, end.unwrap_or(t)]] }));
         if is_local(p) {
+            self.check_file(p)?;
             return self.local_view(p, t, end);
         }
         // a wanted end beyond one view's length isn't honoured (R-18)
@@ -1210,7 +1371,7 @@ impl Engine {
                 let key = format!("v{variant}_{a}_{b}");
                 let file = format!("{}/views/{key}.mp4", store::DIR);
                 let path = dir.join(&file);
-                let m = self.align_raw(pid, variant)?.m;
+                let m = self.align_at(pid, variant, a)?.m;
                 let origin = self.probe_raw(pid, variant, a)?.format_start - m;
                 if !path.is_file() {
                     std::fs::create_dir_all(path.parent().unwrap())?;

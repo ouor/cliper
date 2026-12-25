@@ -53,17 +53,22 @@ pub fn run(mut cmd: Command) -> Result<(), FfmpegError> {
 }
 
 /// Like [`run`], but kills ffmpeg when `cancel` fires.
-pub fn run_cancellable(mut cmd: Command, cancel: &tokio_util::sync::CancellationToken) -> Result<(), FfmpegError> {
+pub fn run_cancellable(cmd: Command, cancel: &tokio_util::sync::CancellationToken) -> Result<(), FfmpegError> {
+    run_for_stderr(cmd, cancel).map(|_| ())
+}
+
+/// [`run_cancellable`] returning the end of what ffmpeg wrote to stderr.
+pub fn run_for_stderr(mut cmd: Command, cancel: &tokio_util::sync::CancellationToken) -> Result<String, FfmpegError> {
     let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(map_spawn)?;
     let stderr = drain_stderr(&mut child);
     loop {
         if let Some(st) = child.try_wait()? {
+            let tail = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
             if !st.success() {
-                let tail = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
                 let tail: String = tail.chars().rev().take(800).collect::<Vec<_>>().into_iter().rev().collect();
                 return Err(FfmpegError::Failed(tail));
             }
-            return Ok(());
+            return Ok(tail);
         }
         if cancel.is_cancelled() {
             let _ = child.kill();

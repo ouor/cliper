@@ -29,11 +29,11 @@ const HEADERS: &[(&str, &str)] = &[
 
 /// Recognize a chzzk URL, a bare number, or `chzzk:<no>`.
 pub fn matches(video: &str) -> Option<String> {
-    let url = Regex::new(r"chzzk\.naver\.com/video/(\d+)").unwrap();
+    let url = Regex::new(r"(?i)chzzk\.naver\.com/video/(\d+)").unwrap();
     if let Some(c) = url.captures(video) {
         return Some(c[1].to_string());
     }
-    let bare = Regex::new(r"^(?:chzzk:)?\s*(\d+)\s*$").unwrap();
+    let bare = Regex::new(r"(?i)^(?:chzzk:)?\s*(\d+)\s*$").unwrap();
     bare.captures(video.trim()).map(|c| c[1].to_string())
 }
 
@@ -120,6 +120,7 @@ fn info(content: &Value, video_id: &str, container: Container, variants: Vec<m3u
         notes: Vec::new(),
         notices: Vec::new(),
         audio_tracks: Vec::new(),
+        fingerprint: None,
     }
 }
 

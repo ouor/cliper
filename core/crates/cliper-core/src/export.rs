@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::{ffmpeg, wav};
 use crate::progress::{Cancelled, CancellationToken, Progress, ProgressFn};
 use crate::project::Loudness;
-use crate::render::{MuteSpan, render, render_full};
+use crate::render::{MuteSpan, Renderer, render_full};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -50,7 +50,8 @@ impl OutputFormat {
 pub struct ExportSpec {
     pub source_mp4: PathBuf,
     pub orig_wav: PathBuf,
-    pub vocals_wav: PathBuf,
+    /// None = nothing is muted, so the song was never separated
+    pub vocals_wav: Option<PathBuf>,
     /// Replace the rendered audio with this file (e.g. a processed stem edited
     /// in a DAW and brought back); its t = 0 sits at stem time `override_offset`.
     /// Mutes are not applied.
@@ -118,6 +119,12 @@ pub struct ExportResult {
     /// (orig − vocals can exceed full scale); None = untouched. Only without
     /// loudness normalisation, which has its own true-peak ceiling.
     pub clip_guard_db: Option<f64>,
+    /// what the user should know about this file: `loudness_failed` (asked to
+    /// normalise, but the loudness couldn't be measured), `copy_reencoded` (no
+    /// keyframe to cut at, so the video was re-encoded), `align_uncertain`
+    /// (sound and picture were lined up without a confirmed match)
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub elapsed_sec: f64,
 }
 
@@ -129,6 +136,9 @@ pub enum ExportError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Invalid(String),
+    /// ffmpeg reported success, but part of the song is missing
+    #[error("the result is only {got:.1} s of {want:.1} s long")]
+    Short { got: f64, want: f64 },
     #[error(transparent)]
     Cancelled(#[from] Cancelled),
 }
@@ -141,6 +151,9 @@ fn ffprobe_path() -> PathBuf {
         _ => PathBuf::from("ffprobe"),
     }
 }
+
+/// Seconds of audio handled at a time: a song can be hours long (C-9).
+const CHUNK_SEC: usize = 30;
 
 /// Last video keyframe at or before `t` (seconds), via ffprobe.
 pub fn keyframe_before(mp4: &Path, t: f64) -> Result<f64, ExportError> {
@@ -155,8 +168,12 @@ pub fn keyframe_before(mp4: &Path, t: f64) -> Result<f64, ExportError> {
         .filter_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok())
         .filter(|&k| k <= t + 1e-3)
         .fold(None, |acc: Option<f64>, k| Some(acc.map_or(k, |a| a.max(k))));
-    Ok(best.unwrap_or(from))
+    // starting up to 12 s early on a guess is worse than saying so (C-16)
+    best.or((from <= 0.0 && t < 0.05).then_some(0.0)).ok_or_else(|| ExportError::Invalid(format!("no keyframe found before {t:.1} s")))
 }
+
+/// An encode that makes no progress for this long is given up.
+const STALL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Run ffmpeg with `-progress pipe:1` (already in `cmd`) reporting over `dur` s.
 fn run_with_progress(mut cmd: std::process::Command, dur: f64, progress: &ProgressFn, cancel: &CancellationToken) -> Result<(), ExportError> {
@@ -168,17 +185,38 @@ fn run_with_progress(mut cmd: std::process::Command, dur: f64, progress: &Progre
         s
     });
     let total_ms = (dur * 1000.0).max(1.0) as u64;
-    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-        if cancel.is_cancelled() {
+    // read on its own thread: a hung ffmpeg writes nothing, and cancelling
+    // must still work then (C-12)
+    let (tx, rx) = std::sync::mpsc::channel::<u64>();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(v) = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms="))
+                && let Ok(us) = v.trim().parse::<u64>()
+                && tx.send(us).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let (mut at, mut moved) = (0u64, std::time::Instant::now());
+    loop {
+        let r = rx.recv_timeout(std::time::Duration::from_millis(200));
+        let hung = moved.elapsed() > STALL;
+        if cancel.is_cancelled() || hung {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Cancelled.into());
+            return Err(if hung { ffmpeg::FfmpegError::Failed("ffmpeg stopped responding".into()).into() } else { Cancelled.into() });
         }
-        let line = line?;
-        if let Some(v) = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms="))
-            && let Ok(us) = v.trim().parse::<u64>()
-        {
-            progress(Progress::new("export.encode", (us / 1000).min(total_ms), total_ms));
+        match r {
+            Ok(us) => {
+                if us != at {
+                    (at, moved) = (us, std::time::Instant::now());
+                }
+                progress(Progress::new("export.encode", (us / 1000).min(total_ms), total_ms));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     let st = child.wait()?;
@@ -199,7 +237,7 @@ struct Measured {
     offset: f64,
 }
 
-fn measure(file: &Path, target: Option<Loudness>) -> Result<Measured, ExportError> {
+fn measure(file: &Path, target: Option<Loudness>, cancel: &CancellationToken) -> Result<Measured, ExportError> {
     let (i, tp) = target.map(|l| (l.target_lufs, l.true_peak)).unwrap_or((-14.0, -1.0));
     let mut c = std::process::Command::new(ffmpeg::ffmpeg_path());
     c.args(["-hide_banner", "-nostdin", "-i"]).arg(file);
@@ -209,8 +247,7 @@ fn measure(file: &Path, target: Option<Loudness>) -> Result<Measured, ExportErro
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000);
     }
-    let out = c.output()?;
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = ffmpeg::run_for_stderr(c, cancel)?;
     let json = err.rfind('{').and_then(|a| err[a..].find('}').map(|b| &err[a..=a + b]));
     let v: serde_json::Value = json
         .and_then(|j| serde_json::from_str(j).ok())
@@ -220,7 +257,8 @@ fn measure(file: &Path, target: Option<Loudness>) -> Result<Measured, ExportErro
 }
 
 fn sanitize_meta(v: &str) -> String {
-    v.replace(['\r', '\n'], " ")
+    // a NUL can't be passed on a command line at all
+    v.replace(|c: char| c.is_control(), " ")
 }
 
 /// Blocking; run on a worker thread.
@@ -230,55 +268,100 @@ pub fn export_song(spec: &ExportSpec, progress: &ProgressFn, cancel: &Cancellati
         return Err(ExportError::Invalid("empty song range".into()));
     }
     let video = spec.format.has_video();
-    let copy = video && spec.video_codec == "copy";
-    let in_t = if copy { (keyframe_before(&spec.source_mp4, spec.in_t + spec.video_offset)? - spec.video_offset).max(0.0) } else { spec.in_t };
+    let mut warnings: Vec<String> = Vec::new();
+    let mut codec = spec.video_codec.clone();
+    let mut in_t = spec.in_t;
+    if video && codec == "copy" {
+        match keyframe_before(&spec.source_mp4, spec.in_t + spec.video_offset) {
+            Ok(k) => in_t = (k - spec.video_offset).max(0.0),
+            Err(ExportError::Invalid(m)) => {
+                tracing::warn!("{m}; re-encoding instead of copying");
+                codec = "libx264".into();
+                warnings.push("copy_reencoded".into());
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let dur = spec.out_t - in_t;
 
     progress(Progress::note("export.render", "render_audio", "rendering audio"));
-    let (rate, audio) = match &spec.audio_override {
-        Some(path) => {
-            let pcm = ffmpeg::decode(path, crate::stems::STEM_RATE, 2, None, None)?.read_all()?;
-            let silence = vec![0f32; pcm.len()];
-            let off = spec.override_offset;
-            (crate::stems::STEM_RATE, render(&pcm, &silence, crate::stems::STEM_RATE, in_t - off, spec.out_t - off, &[], spec.fade_in, spec.fade_out))
-        }
-        None => {
-            // read just the song's frames; render on that window's time base
-            let (rate, _, _) = wav::info(&spec.orig_wav)?;
-            let a = (in_t.max(0.0) * rate as f64).round() as u64;
-            let n = ((spec.out_t - in_t).max(0.0) * rate as f64).round() as u64 + 1;
-            let orig = wav::read_f32_range(&spec.orig_wav, a, n)?;
-            let voc = wav::read_f32_range(&spec.vocals_wav, a, n)?;
-            if orig.sample_rate != voc.sample_rate || orig.channels != 2 || voc.channels != 2 {
-                return Err(ExportError::Invalid("stems must be stereo at the same rate".into()));
-            }
-            let t0 = a as f64 / rate as f64;
-            let mutes = shift(&spec.mutes, t0);
-            let out = render(&orig.samples, &voc.samples, rate, in_t - t0, spec.out_t - t0, &mutes, spec.fade_in, spec.fade_out);
-            (rate, out)
-        }
-    };
-    // over full scale (accompaniment = orig − vocals can be): scale the song
-    // down just enough instead of letting the encoder hard-clip
-    let mut audio = audio;
-    let peak = audio.iter().fold(0f32, |m, x| m.max(x.abs()));
-    let clip_guard_db = if spec.loudness.is_none() && peak > 0.999 {
-        let g = 0.999 / peak;
-        audio.iter_mut().for_each(|x| *x *= g);
-        Some(20.0 * (g as f64).log10())
-    } else {
-        None
-    };
     if let Some(dir) = spec.out.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp_wav = spec.out.with_extension("render.wav");
-    wav::write_f32(&tmp_wav, rate, 2, &audio)?;
-    drop(audio);
+    let tmp2 = spec.out.with_extension("render2.wav");
+    let _tmp = RemoveFiles(vec![tmp_wav.clone(), tmp2.clone()]);
+    // where the sound comes from, and the source second its frame 0 is at
+    let (orig, vocals, off, mutes) = match &spec.audio_override {
+        Some(path) => {
+            let mut rd = ffmpeg::decode(path, crate::stems::STEM_RATE, 2, None, None)?;
+            let mut w = wav::WavWriter::create_for(&tmp2, crate::stems::STEM_RATE, 2, (dur.max(0.0) * crate::stems::STEM_RATE as f64) as u64)?;
+            let mut buf = vec![0f32; 1 << 16];
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(Cancelled.into());
+                }
+                let n = rd.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                w.write(&buf[..n])?;
+            }
+            w.finish()?;
+            (&tmp2, None, spec.override_offset, &[][..])
+        }
+        None => (&spec.orig_wav, spec.vocals_wav.as_ref(), 0.0, &spec.mutes[..]),
+    };
+    let (rate, _, _) = wav::info(orig)?;
+    if vocals.map(|v| wav::info(v)).transpose()?.is_some_and(|(r, _, _)| r != rate) {
+        return Err(ExportError::Invalid("stems must be at the same rate".into()));
+    }
+    let base = ((in_t - off) * rate as f64).round() as i64;
+    let n = (dur * rate as f64).round() as usize;
+    let song = Renderer::new(rate, base, n, mutes, spec.fade_in, spec.fade_out);
+    let mut w = wav::WavWriter::create_for(&tmp_wav, rate, 2, n as u64)?;
+    let mut peak = 0f32;
+    for k in (0..n).step_by(CHUNK_SEC * rate as usize) {
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        let len = (CHUNK_SEC * rate as usize).min(n - k);
+        // silence where the source has nothing (a few ms at a broadcast's ends)
+        let o = wav::read_f32_padded(orig, base + k as i64, len)?;
+        let v = vocals.map(|v| wav::read_f32_padded(v, base + k as i64, len)).transpose()?;
+        let out = song.chunk(k, &o, v.as_deref());
+        peak = out.iter().fold(peak, |m, x| m.max(x.abs()));
+        w.write(&out)?;
+    }
+    w.finish()?;
+    // over full scale (accompaniment = orig − vocals can be): scale the song
+    // down just enough instead of letting the encoder hard-clip
+    let clip_guard_db = if spec.loudness.is_none() && peak > 0.999 {
+        let g = 0.999 / peak;
+        let mut w = wav::WavWriter::create_for(&tmp2, rate, 2, n as u64)?;
+        for k in (0..n).step_by(CHUNK_SEC * rate as usize) {
+            let mut x = wav::read_f32_range(&tmp_wav, k as u64, (CHUNK_SEC * rate as usize) as u64)?.samples;
+            x.iter_mut().for_each(|s| *s *= g);
+            w.write(&x)?;
+        }
+        w.finish()?;
+        std::fs::remove_file(&tmp_wav)?;
+        std::fs::rename(&tmp2, &tmp_wav)?;
+        Some(20.0 * (g as f64).log10())
+    } else {
+        None
+    };
 
     // loudness: always measured (shown to the user), applied only when requested
     progress(Progress::note("export.render", "measure_loudness", "measuring loudness"));
-    let m = measure(&tmp_wav, spec.loudness).ok();
+    let m = match measure(&tmp_wav, spec.loudness, cancel) {
+        Ok(m) => Some(m),
+        Err(_) if cancel.is_cancelled() => return Err(Cancelled.into()),
+        Err(e) => {
+            tracing::warn!("loudness measurement: {e}");
+            None
+        }
+    };
     // loudnorm stays linear only if the gain keeps the true peak under the
     // ceiling and the target LRA isn't below the measured one (so the LRA
     // target is set to at least the measured range)
@@ -302,6 +385,11 @@ pub fn export_song(spec: &ExportSpec, progress: &ProgressFn, cancel: &Cancellati
             m.thresh,
             m.offset
         )),
+        // silence has no loudness to correct; a failed measurement does matter
+        (Some(_), None) => {
+            warnings.push("loudness_failed".into());
+            None
+        }
         _ => None,
     };
 
@@ -376,7 +464,7 @@ pub fn export_song(spec: &ExportSpec, progress: &ProgressFn, cancel: &Cancellati
         c
     };
 
-    let mut used = if video { spec.video_codec.clone() } else { String::new() };
+    let mut used = if video { codec } else { String::new() };
     let mut res = run_with_progress(build(&used), dur, progress, cancel);
     // fall back to x264 only when NVENC itself failed (no NVIDIA GPU / driver),
     // not for input errors that would fail again
@@ -389,7 +477,14 @@ pub fn export_song(spec: &ExportSpec, progress: &ProgressFn, cancel: &Cancellati
         used = "libx264".into();
         res = run_with_progress(build(&used), dur, progress, cancel);
     }
-    let _ = std::fs::remove_file(&tmp_wav);
+    // exit code 0 isn't proof of a whole song (C-15)
+    if res.is_ok()
+        && let Ok(p) = crate::local::probe(&spec.out)
+        && p.duration > 0.0
+        && p.duration < dur - 1.0
+    {
+        res = Err(ExportError::Short { got: p.duration, want: dur });
+    }
     if res.is_err() {
         let _ = std::fs::remove_file(&spec.out);
     }
@@ -402,8 +497,20 @@ pub fn export_song(spec: &ExportSpec, progress: &ProgressFn, cancel: &Cancellati
         in_t,
         loudness: report,
         clip_guard_db,
+        warnings,
         elapsed_sec: t0.elapsed().as_secs_f64(),
     })
+}
+
+/// Deletes working files on drop.
+struct RemoveFiles(Vec<PathBuf>);
+
+impl Drop for RemoveFiles {
+    fn drop(&mut self) {
+        for f in &self.0 {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }
 
 // ── editor / DAW hand-off ────────────────────────────────────────────────
@@ -456,7 +563,7 @@ fn hms_ms(t: f64) -> String {
 
 /// Write sample-aligned WAV stems (32-bit float, clip rate) + a marker CSV and
 /// a Reaper project laying them out, for finishing in an editor / DAW.
-pub fn export_stems(spec: &StemsSpec, progress: &ProgressFn) -> Result<StemsResult, ExportError> {
+pub fn export_stems(spec: &StemsSpec, progress: &ProgressFn, cancel: &CancellationToken) -> Result<StemsResult, ExportError> {
     std::fs::create_dir_all(&spec.dir)?;
     progress(Progress::note("export.stems", "write_stems", "writing stems"));
     let (rate, _, frames_o) = wav::info(&spec.orig_wav)?;
@@ -464,19 +571,26 @@ pub fn export_stems(spec: &StemsSpec, progress: &ProgressFn) -> Result<StemsResu
     let a = (spec.in_t - spec.handles).max(0.0);
     let total = frames_o.min(frames_v) as f64 / rate as f64;
     let b = (spec.out_t + spec.handles).min(total);
-    // only [a, b] is read; times inside it are relative to a
     let fa = (a * rate as f64).round() as u64;
     let fb = ((b * rate as f64).round() as u64).max(fa);
-    let orig = wav::read_f32_range(&spec.orig_wav, fa, fb - fa)?;
-    let voc = wav::read_f32_range(&spec.vocals_wav, fa, fb - fa)?;
-    let t0 = fa as f64 / rate as f64;
-    let processed = render_full(&orig.samples, &voc.samples, rate, &shift(&spec.mutes, t0));
-    let inst: Vec<f32> = orig.samples.iter().zip(&voc.samples).map(|(o, v)| o - v).collect();
-    let mut files = Vec::new();
-    for (suffix, data) in [("original", &orig.samples), ("processed", &processed), ("vocals", &voc.samples), ("accompaniment", &inst)] {
-        let p = spec.dir.join(format!("{}_{suffix}.wav", spec.name));
-        wav::write_f32(&p, rate, 2, data)?;
-        files.push(p);
+    let files: Vec<PathBuf> =
+        ["original", "processed", "vocals", "accompaniment"].iter().map(|suffix| spec.dir.join(format!("{}_{suffix}.wav", spec.name))).collect();
+    let mut out: Vec<wav::WavWriter> = files.iter().map(|p| wav::WavWriter::create_for(p, rate, 2, fb - fa)).collect::<Result<_, _>>()?;
+    for k in (fa..fb).step_by(CHUNK_SEC * rate as usize) {
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        let n = (fb - k).min((CHUNK_SEC * rate as usize) as u64);
+        let orig = wav::read_f32_range(&spec.orig_wav, k, n)?.samples;
+        let voc = wav::read_f32_range(&spec.vocals_wav, k, n)?.samples;
+        let processed = render_full(&orig, &voc, rate, &shift(&spec.mutes, k as f64 / rate as f64));
+        let inst: Vec<f32> = orig.iter().zip(&voc).map(|(o, v)| o - v).collect();
+        for (w, data) in out.iter_mut().zip([&orig, &processed, &voc, &inst]) {
+            w.write(data)?;
+        }
+    }
+    for w in out {
+        w.finish()?;
     }
 
     // markers: times relative to the files' start, plus VOD timecode
@@ -516,7 +630,7 @@ pub fn export_stems(spec: &StemsSpec, progress: &ProgressFn) -> Result<StemsResu
         c.arg("-y").args(["-ss", &format!("{:.6}", a + spec.video_offset)]).arg("-i").arg(&spec.source_mp4);
         c.args(["-t", &format!("{len:.6}"), "-vf", "scale=-2:720", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-c:a", "aac", "-b:a", "128k"]);
         c.arg(&p);
-        ffmpeg::run(c)?;
+        ffmpeg::run_cancellable(c, cancel)?;
         Some(p)
     } else {
         None

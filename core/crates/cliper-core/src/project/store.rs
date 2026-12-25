@@ -200,6 +200,7 @@ impl Store {
         // original's id, and saving under that would overwrite the original
         p.id = id.to_string();
         drop_unsafe_paths(&mut p);
+        drop_bad_values(&mut p);
         if p.uid.is_empty() {
             p.uid = super::model::new_uid();
             self.save_raw(&p)?;
@@ -239,6 +240,41 @@ impl Store {
             .collect();
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         out
+    }
+
+    /// Project folders that can't be opened: (folder, why) (JA-21).
+    pub fn broken(&self) -> Vec<(PathBuf, StoreError)> {
+        let (roots, dirs) = self.locations();
+        let mut all: Vec<PathBuf> =
+            std::iter::once(&self.root).chain(&roots).flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten().map(|e| e.path())).collect();
+        all.extend(dirs);
+        let mut out = Vec::new();
+        for d in all.into_iter().filter(|d| d.join("project.json").is_file()) {
+            let name = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let id = if same_dir(&d, &self.root.join(&name)) { Some(name) } else { project_id_at(&d) };
+            let e = match id {
+                // (one hidden by another project with its id isn't broken)
+                Some(id) if same_dir(&self.dir(&id), &d) => match self.load(&id) {
+                    Ok(_) => continue,
+                    Err(e) => e,
+                },
+                Some(_) => continue,
+                None => match std::fs::read(d.join("project.json")) {
+                    Err(e) => e.into(),
+                    Ok(b) => match serde_json::from_slice::<serde_json::Value>(&b) {
+                        Err(e) => e.into(),
+                        Ok(_) => std::io::Error::other("project.json has no valid project id").into(),
+                    },
+                },
+            };
+            out.push((d, e));
+        }
+        out
+    }
+
+    /// Projects in other places: id → folder.
+    pub fn external(&self) -> std::collections::HashMap<String, PathBuf> {
+        self.extra().index.clone()
     }
 
     /// Ids of every known project (projects folder + other locations).
@@ -294,6 +330,33 @@ fn drop_unsafe_paths(p: &mut Project) {
     p.stems.retain(|s| is_inside(&s.dir));
     if p.audio.as_ref().is_some_and(|a| !is_inside(&a.file)) {
         p.audio = None;
+    }
+}
+
+/// Values no Cliper writes (a file edited by hand): negative margins made a
+/// cleanup delete video in use, a huge range ran out of memory (D-10).
+fn drop_bad_values(p: &mut Project) {
+    // a week; no broadcast is longer
+    const MAX: f64 = 7.0 * 86400.0;
+    let ok = |a: f64, b: f64| a.is_finite() && b.is_finite() && a >= 0.0 && a < b && b <= MAX;
+    let n = (p.songs.len(), p.stems.len());
+    p.songs.retain(|s| ok(s.start, s.end));
+    p.stems.retain(|s| ok(s.start, s.end) && s.sample_rate > 0);
+    if n != (p.songs.len(), p.stems.len()) {
+        tracing::warn!("{}: ignored songs or separated ranges with impossible times", p.id);
+    }
+    for s in p.songs.iter_mut() {
+        s.mutes.retain(|m| m.start.is_finite() && m.end.is_finite() && m.start < m.end && m.fade_in >= 0.0 && m.fade_out >= 0.0);
+        for f in [&mut s.fade_in, &mut s.fade_out] {
+            *f = f.filter(|x| x.is_finite() && *x >= 0.0);
+        }
+    }
+    for l in [&mut p.talk, &mut p.talk_scanned, &mut p.talk_pending] {
+        l.retain(|r| ok(r.0, r.1));
+    }
+    if let Err(e) = crate::engine::validate_settings(&p.settings) {
+        tracing::warn!("{}: settings replaced by defaults: {e}", p.id);
+        p.settings = super::model::Settings { output_dir: p.settings.output_dir.take(), audio_track: p.settings.audio_track, ..Default::default() };
     }
 }
 

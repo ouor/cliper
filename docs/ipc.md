@@ -501,6 +501,8 @@ See `protocol.ts` for exact shapes.
 | `system.set_keep_awake` | request | `{enabled}` keep the PC awake while jobs run (persisted in the `--config` file; `serve --no-keep-awake` overrides) |
 | `project.list` / `get` / `create` / `delete` | request | `create` takes a URL, chzzk number, `soop:<id>` or a local file path (`source.audio_tracks` lists its audio streams). `list` → `ProjectSummary` with `unreviewed`, `unconfirmed_mutes`, `separated_songs` (enabled songs fully separated), `pinned`, `vod`, `dir` (absolute folder), `has_audio` (false after cleanup level `audio`), `has_detection`, `last_error`. Opening an older project migrates it (see the end); a project written by a newer Cliper fails with `SCHEMA_NEWER` and is not touched |
 | `project.update_settings` | request | margins (0–300 s; "앞뒤 여유", per project), rendition height (for video fetched from now on), mute fade, encoder, output dir, `audio_track` (local; run `audio.fetch` again after changing it) |
+| `project.create` (more) | request | `{input, force?}`. `LOCATION_OFFLINE` (`data: {id, dir}`): this broadcast's project is on a registered location that can't be reached; `force: true` makes a new one anyway. A recording saved over the one a project was made from gets a project of its own (`source.fingerprint`) |
+| `project.problems` | request | `{}` → `{broken: [{dir, name, code, message}], offline: [path]}`: project folders `project.list` leaves out because they don't open (`SCHEMA_NEWER`, `IO`), and registered locations that can't be reached |
 | `project.set_pinned` | request | `{id, pinned}` → Project |
 | `song.update` | request | `{song_id, patch, base_revision?}` partial Song (not `id/export/confidence`; unknown fields → `INVALID_PARAMS`; `mutes` replaces the list; `video_wanted` / `listened` are settable) → Project |
 | `song.add` | request | `{song, base_revision?}` → `{project, song_id}` |
@@ -517,6 +519,7 @@ See `protocol.ts` for exact shapes.
 | `video.cancel` | request | `{id, request_id?}` → `{cancelled}` |
 | `video.prioritize` | request | `{id, request_id, priority}` |
 | `video.retry` | request | `{id, ranges?}` → `FetchPlan \| null` (failed segments no request holds get a new one) |
+| `video.refetch` | request | `{id, t}` → `FetchPlan`: the video at `t` doesn't play, fetch the part around it again (local recording: cut the preview again, `null`). Deletes nothing when the replay is gone (`VOD_GONE`) or can't be checked (`NETWORK` …); `BUSY` while a job runs |
 | `video.pause` | request | `{paused}` app-wide, persisted |
 | `video.view` | request | `{id, t, end?}` → `VideoView`; `VIDEO_MISSING` if there's no video at `t` |
 | `stems.ensure` | job | `{id, song_ids?, ranges?}` → `EnsureResult` |
@@ -526,7 +529,7 @@ See `protocol.ts` for exact shapes.
 | `detect.default_params` / `detect.rerun` | request | rerun is instant (cached probabilities) |
 | `audio.fetch` | job | |
 | `detect.run` | job | `{params?, retag?}` |
-| `export.run` | job | `ExportOptions`: `song_ids?`, `format?` (mp4/wav/flac/mp3), `fetch?` (fetch missing video first), `video_codec?` ("copy" = fast), `export_height?` / `video_bitrate_k?` / `audio_bitrate_k?` (per-run overrides of the settings below), `include_unconfirmed?`, `apply_mutes?` (false = original audio for this run only), `stems?` + `also_render?`, `handles?`, `reference_video?`, `audio_overrides?` (song id → audio file aligned to the hand-off files' start). Result `{exports, stems, failed}` |
+| `export.run` | job | `ExportOptions`: `song_ids?`, `format?` (mp4/wav/flac/mp3), `fetch?` (fetch missing video first), `video_codec?` ("copy" = fast), `export_height?` / `video_bitrate_k?` / `audio_bitrate_k?` (per-run overrides of the settings below), `include_unconfirmed?`, `apply_mutes?` (false = original audio for this run only), `stems?` + `also_render?`, `handles?`, `reference_video?`, `audio_overrides?` (song id → audio file aligned to the hand-off files' start). Result `{exports, stems, failed}`; a song may be in both `stems` and `failed` (hand-off files written, rendering failed). `ExportResult.warnings`: `loudness_failed` (exported at the original level), `copy_reencoded` (couldn't be cut without re-encoding), `align_uncertain`. Songs in which nothing is muted aren't separated first |
 | `songs.match_setlist` | request | `{text, tolerance?=150, apply?, overwrite?}` → `SetlistMatch` |
 | `project.export_metadata` | request | `{format: csv/json/chapters/timestamps, include_disabled?, path?}` → `{text, path}` |
 | `queue.add` / `list` / `cancel` / `clear` | request | batch of inputs; `add` = `{inputs, through?, settings?, params?}`: `through` is `detect` (default) or `clips` (= video at priority `batch` + stems), `settings` / `params` are the project settings (partial) and detection params for the projects it creates. Kept in `queue.json` in the projects folder: waiting and running entries go on after an engine restart; progress via `queue.changed` + the entry's `job_id` |
@@ -576,7 +579,9 @@ in ms of video), `separate`, `talk`, `export.run`, `export.render`,
 Note codes: `copy_audio_track`, `find_talk`, `fallback_segments {count}`,
 `render_audio`, `measure_loudness`, `write_stems`, `write_reference_video`,
 `decode`, `silent_segments {count}` (segments without audio filled with
-silence, keeping the timeline), `gpu_out_of_memory` (separation redone on the
+silence, keeping the timeline), `offline_wait` (no network; goes on by itself), `nan_frames` (some frames could
+not be judged), `talk_failed` (separation kept, talk is searched again next
+time), `gpu_failed` (separating on the CPU), `gpu_out_of_memory` (separation redone on the
 CPU), `stems_reseparated` (old stems didn't match the video; separated again),
 `reencode_joined` (an export joining two video streams can't stream-copy).
 Unknown codes may appear later — ignore them.
@@ -636,6 +641,9 @@ the engine code; some errors add details next to it:
 | `NETWORK` | retry |
 | `PLATFORM` | the platform answered with an error (5xx, rate limit) — retry later |
 | `VOD_CHANGED` | the platform re-encoded the VOD, so its segments no longer match the fetched audio (also in `vod.code`): run `audio.fetch` again — songs and mutes are kept, downloaded video is dropped |
+| `FILE_CHANGED` | the local recording is another file than the project was made from; `project.create` with its path makes a new project |
+| `LOCATION_OFFLINE` | `project.create`: the project is on a location that can't be reached now (`data: {id, dir}`) |
+| `ROOT_IN_USE` | another engine uses the folder this project is in (`data.root`); nothing was changed |
 | `FILE_MISSING` / `FILE_NO_AUDIO` | a local recording that isn't there / has no readable audio |
 | `ROOT_UNWRITABLE` | (`engine.failed`) the projects folder `data.root` can't be written |
 | `CDN_TRUNCATED` | the CDN holds a broken copy; lower rendition or retry later |

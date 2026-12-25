@@ -77,7 +77,7 @@ impl Probs {
             return None;
         }
         let rd = |k: usize| -> Vec<f32> {
-            b[28 + k * n * 4..28 + (k + 1) * n * 4].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+            b[28 + k * n * 4..28 + (k + 1) * n * 4].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).map(|x| if x.is_finite() { x } else { 0.0 }).collect()
         };
         Some(Probs { fps, duration, music: rd(0), speech: rd(1), sing: rd(2) })
     }
@@ -162,8 +162,25 @@ impl Tagger {
                 break;
             }
         }
+        // one NaN would spoil every running average after it, and with that all
+        // later songs (C-11)
+        let bad = drop_nan(&mut frames);
+        if bad > 0 {
+            tracing::warn!("the detection model gave no number for {bad} frames; treated as silence");
+            progress(Progress::note("detect.tag", "nan_frames", format!("{bad} frames could not be judged")));
+        }
         Ok(resample_grid(&frames, total as f64 / SAMPLE_RATE as f64))
     }
+}
+
+/// Frames with a value that isn't a number count as nothing heard.
+fn drop_nan(frames: &mut [[f32; 3]]) -> usize {
+    let mut n = 0;
+    for f in frames.iter_mut().filter(|f| f.iter().any(|x| !x.is_finite())) {
+        *f = [0.0; 3];
+        n += 1;
+    }
+    n
 }
 
 /// `np.interp(arange(n)/fps, linspace(0, n/fps, len(fw)), fw)` per group, with

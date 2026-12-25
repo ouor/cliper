@@ -43,6 +43,9 @@ pub struct Locations {
     pub project_roots: Vec<PathBuf>,
     /// single project folders opened from elsewhere
     pub project_dirs: Vec<PathBuf>,
+    /// project id → its folder, for every project last seen in those places:
+    /// tells which projects are on a drive that isn't connected (D-04)
+    pub known: std::collections::BTreeMap<String, PathBuf>,
 }
 
 /// Default per-user preferences file.
@@ -63,13 +66,31 @@ fn legacy(root: &Path) -> Option<serde_json::Value> {
 /// aside and its `.bak` used; the second value is a warning to report.
 pub fn load_guarded<T: DeserializeOwned>(path: &Path) -> (Option<T>, Option<String>) {
     let parse = |p: &Path| std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<T>(&b).ok());
-    if !path.exists() {
-        return (None, None);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // an antivirus or a sync client can hold the file for a moment: that is
+    // not a damaged file (D-14)
+    let mut read = std::fs::read(path);
+    for _ in 0..10 {
+        match &read {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                read = std::fs::read(path);
+            }
+            _ => break,
+        }
     }
-    if let Some(v) = parse(path) {
+    let bytes = match read {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(e) => {
+            let w = format!("{} could not be opened ({e}); the last good copy or defaults are used", path.display());
+            tracing::error!("{w}");
+            return (parse(&path.with_file_name(format!("{name}.bak"))), Some(w));
+        }
+    };
+    if let Ok(v) = serde_json::from_slice::<T>(&bytes) {
         return (Some(v), None);
     }
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let bad = path.with_file_name(format!("{name}.corrupt-{}", chrono::Utc::now().format("%Y%m%d%H%M%S")));
     let moved = std::fs::rename(path, &bad).is_ok();
     let bak = parse(&path.with_file_name(format!("{name}.bak")));
@@ -162,6 +183,20 @@ pub fn lock_root(root: &Path) -> Result<RootLock, (bool, String)> {
     ))
 }
 
+/// Does another engine use this projects folder right now? Nothing is created
+/// or kept open there (it may be on a drive the user wants to eject, D-11).
+pub fn root_in_use(root: &Path) -> bool {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+    }
+    // 32 = ERROR_SHARING_VIOLATION
+    matches!(o.open(root.join(".cliper.lock")), Err(e) if e.raw_os_error() == Some(32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,7 +206,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("cliper-prefs-{}-{}", std::process::id(), crate::project::new_id("")));
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("locations.json");
-        let l = Locations { project_roots: vec![PathBuf::from("C:/old")], project_dirs: vec![] };
+        let l = Locations { project_roots: vec![PathBuf::from("C:/old")], ..Default::default() };
         save_guarded(&f, &l).unwrap();
         save_guarded(&f, &l).unwrap(); // now there is a .bak too
         std::fs::write(&f, b"{ not json").unwrap();
@@ -191,7 +226,10 @@ mod tests {
         let lk = lock_root(&root).unwrap();
         #[cfg(windows)]
         assert!(lock_root(&root).unwrap_err().0, "held by another, not a permission problem");
+        #[cfg(windows)]
+        assert!(root_in_use(&root));
         drop(lk);
+        assert!(!root_in_use(&root));
         assert!(lock_root(&root).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }

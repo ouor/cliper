@@ -128,6 +128,37 @@ pub fn project_id(path: &Path) -> String {
     format!("local-{}-{:08x}", if stem.is_empty() { "file".into() } else { stem }, h as u32)
 }
 
+/// `<offset>:<length>:<hash>` of a piece of the file. Taken past the header
+/// (which a recorder rewrites when it finishes), so a recording that is still
+/// growing keeps its fingerprint while a new one under the same name doesn't.
+pub fn fingerprint(path: &Path) -> Option<String> {
+    const LEN: u64 = 64 << 10;
+    let size = std::fs::metadata(path).ok()?.len();
+    let at = if size >= (1 << 20) + LEN { 1 << 20 } else { 0 };
+    piece(path, at, LEN.min(size))
+}
+
+fn piece(path: &Path, at: u64, len: u64) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut b = vec![0u8; len.min(1 << 20) as usize];
+    f.read_exact(&mut b).ok()?;
+    Some(format!("{at}:{len}:{}", &format!("{:x}", Sha256::digest(&b))[..16]))
+}
+
+/// Is the file at `path` still the one `print` was taken from?
+/// (None = can't tell: the file can't be read now)
+pub fn same_file(path: &Path, print: &str) -> Option<bool> {
+    let mut it = print.split(':');
+    let (at, len) = (it.next()?.parse().ok()?, it.next()?.parse::<u64>().ok()?);
+    if std::fs::metadata(path).ok()?.len() < at + len {
+        return Some(false);
+    }
+    Some(piece(path, at, len)? == print)
+}
+
 pub fn source_info(path: &Path) -> Result<SourceInfo, LocalError> {
     let pr = probe(path)?;
     let modified = std::fs::metadata(path)
@@ -164,6 +195,7 @@ pub fn source_info(path: &Path) -> Result<SourceInfo, LocalError> {
         notes,
         notices,
         audio_tracks: pr.audio_tracks,
+        fingerprint: fingerprint(path),
     })
 }
 

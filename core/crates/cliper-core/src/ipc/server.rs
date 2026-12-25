@@ -85,6 +85,8 @@ struct CookiesArg {
 #[derive(Deserialize)]
 struct CreateArg {
     input: String,
+    #[serde(default)]
+    force: bool,
 }
 #[derive(Deserialize)]
 struct SettingsArg {
@@ -283,7 +285,14 @@ pub async fn dispatch(eng: &Arc<Engine>, method: &str, params: Value) -> Result<
             Ok(json!(true))
         }
         "project.list" => to_json(eng.list_async().await?),
-        "project.create" => to_json(eng.create(&p::<CreateArg>(&params)?.input).await?),
+        "project.create" => {
+            let a: CreateArg = p(&params)?;
+            to_json(eng.create_with(&a.input, a.force).await?)
+        }
+        "project.problems" => {
+            let eng = eng.clone();
+            to_json(tokio::task::spawn_blocking(move || eng.problems()).await.map_err(|e| ApiError::new("INTERNAL", e))?)
+        }
         "project.get" => to_json(eng.get(&p::<IdArg>(&params)?.id)?),
         "project.delete" => {
             eng.delete(&p::<IdArg>(&params)?.id).await?;
@@ -371,6 +380,10 @@ pub async fn dispatch(eng: &Arc<Engine>, method: &str, params: Value) -> Result<
             let a: RangesArg = p(&params)?;
             to_json(eng.video_retry(&a.id, a.ranges)?)
         }
+        "video.refetch" => {
+            let a: ViewArg = p(&params)?;
+            to_json(eng.video_refetch(&a.id, a.t).await?)
+        }
         "video.pause" => {
             eng.video_pause(p::<PauseArg>(&params)?.paused)?;
             Ok(json!(true))
@@ -431,7 +444,9 @@ pub async fn dispatch(eng: &Arc<Engine>, method: &str, params: Value) -> Result<
 
 /// Run the server until stdin closes or `engine.shutdown` is received.
 pub async fn serve(cfg: EngineConfig) -> anyhow::Result<()> {
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    crate::addon::apply_pending(&crate::addon::cuda_addon_dir());
+    // None = everything was sent
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Option<String>>();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
     let eng = match Engine::try_new(cfg, ev_tx) {
         Ok(e) => e,
@@ -448,38 +463,50 @@ pub async fn serve(cfg: EngineConfig) -> anyhow::Result<()> {
 
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        while let Some(line) = out_rx.recv().await {
+        while let Some(Some(line)) = out_rx.recv().await {
             if stdout.write_all(line.as_bytes()).await.is_err() || stdout.write_all(b"\n").await.is_err() {
                 break;
             }
             let _ = stdout.flush().await;
         }
     });
+    let ready = json!({ "jsonrpc": "2.0", "method": "engine.ready",
+        "params": { "protocol": PROTOCOL_VERSION, "min_client_protocol": MIN_CLIENT_PROTOCOL, "system": eng.system_info() } });
+    let _ = out_tx.send(Some(ready.to_string()));
+    // events only after it: jobs may have started already (A-15)
     {
         let out = out_tx.clone();
         tokio::spawn(async move {
             while let Some(e) = ev_rx.recv().await {
-                let _ = out.send(event_to_notification(e).to_string());
+                let _ = out.send(Some(event_to_notification(e).to_string()));
             }
         });
     }
-
-    let ready = json!({ "jsonrpc": "2.0", "method": "engine.ready",
-        "params": { "protocol": PROTOCOL_VERSION, "min_client_protocol": MIN_CLIENT_PROTOCOL, "system": eng.system_info() } });
-    let _ = out_tx.send(ready.to_string());
     eng.queue_resume();
 
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim();
-        if line.is_empty() {
+    let mut stdin = BufReader::new(tokio::io::stdin());
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        if stdin.read_until(b'\n', &mut raw).await? == 0 {
+            break;
+        }
+        if raw.trim_ascii().is_empty() {
             continue;
         }
-        let req: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
+        let refuse = |code: i64, m: &str| {
+            let _ = out_tx.send(Some(json!({ "jsonrpc": "2.0", "id": null, "error": rpc_error(code, m, None) }).to_string()));
+        };
+        // bytes, not a string: a line that isn't UTF-8 is an error in that
+        // line, not the end of the input (A-14)
+        let req: Value = match serde_json::from_slice(&raw) {
+            Ok(v @ Value::Object(_)) => v,
+            Ok(_) => {
+                refuse(-32600, "invalid request (an object is expected; batches are not supported)");
+                continue;
+            }
             Err(e) => {
-                let err = rpc_error(-32700, &format!("parse error: {e}"), None);
-                let _ = out_tx.send(json!({ "jsonrpc": "2.0", "id": null, "error": err }).to_string());
+                refuse(-32700, &format!("parse error: {e}"));
                 continue;
             }
         };
@@ -494,17 +521,13 @@ pub async fn serve(cfg: EngineConfig) -> anyhow::Result<()> {
             None
         };
         if let Some(err) = bad {
-            if let Some(id) = id {
-                let _ = out_tx.send(json!({ "jsonrpc": "2.0", "id": id, "error": err }).to_string());
-            }
+            let _ = out_tx.send(Some(json!({ "jsonrpc": "2.0", "id": id, "error": err }).to_string()));
             continue;
         }
         if method == "engine.shutdown" {
-            for j in eng.jobs() {
-                eng.cancel(&j.job_id);
-            }
+            eng.cancel_all();
             if let Some(id) = id {
-                let _ = out_tx.send(json!({ "jsonrpc": "2.0", "id": id, "result": true }).to_string());
+                let _ = out_tx.send(Some(json!({ "jsonrpc": "2.0", "id": id, "result": true }).to_string()));
             }
             break;
         }
@@ -524,13 +547,20 @@ pub async fn serve(cfg: EngineConfig) -> anyhow::Result<()> {
                 }
                 Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": api_error(&e) }),
             };
-            let _ = out.send(msg.to_string());
+            let _ = out.send(Some(msg.to_string()));
         });
     }
     // stdin closed or engine.shutdown: stop all work (jobs observe the token;
     // blocking work is bounded by the runtime's shutdown timeout in main)
     eng.cancel_all();
-    drop(out_tx);
+    // jobs get a moment to stop, then the last lines go out (A-13)
+    for _ in 0..40 {
+        if eng.jobs().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let _ = out_tx.send(None);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer).await;
     Ok(())
 }

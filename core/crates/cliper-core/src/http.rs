@@ -102,6 +102,12 @@ impl From<reqwest::Error> for NetError {
 }
 
 impl NetError {
+    /// The request never got an answer: no network, or the host can't be reached
+    /// (not "this transfer broke off", which the next try may not see).
+    pub fn no_network(&self) -> bool {
+        matches!(self, NetError::Request(e) if e.status().is_none() && !e.is_body() && !e.is_decode())
+    }
+
     pub fn status(&self) -> Option<u16> {
         match self {
             NetError::Status { status, .. } => Some(*status),

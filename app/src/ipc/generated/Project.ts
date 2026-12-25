@@ -42,6 +42,11 @@ talk: Array<[number, number]>,
  */
 talk_scanned: Array<[number, number]>, 
 /**
+ * separated, but the search for talk failed or was cancelled: searched
+ * again with the next separation (C-3)
+ */
+talk_pending: Array<[number, number]>, 
+/**
  * 📌 keep: cleanup refuses this project unless forced
  */
 pinned: boolean, 

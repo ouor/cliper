@@ -58,6 +58,19 @@ pub fn iter_boxes(buf: &[u8], start: usize, end: usize) -> Vec<([u8; 4], BoxRef)
     out
 }
 
+/// First `moof` among the top-level boxes of `buf`, also when it runs past the
+/// end of `buf` (a read window smaller than the box): its `end()` then says how
+/// many bytes are needed. [`iter_boxes`] hides such a box.
+pub fn find_moof(buf: &[u8]) -> Option<BoxRef> {
+    let whole = iter_boxes(buf, 0, buf.len());
+    if let Some((_, b)) = whole.iter().find(|(t, _)| t == b"moof") {
+        return Some(*b);
+    }
+    let o = whole.last().map_or(0, |(_, b)| b.end());
+    let size = be32(buf, o)? as usize;
+    (buf.get(o + 4..o + 8)? == b"moof" && size > 8).then_some(BoxRef { start: o, header: 8, size })
+}
+
 /// Depth-first search for a nested box path, e.g. `[b"moof", b"traf"]`.
 pub fn find_box(buf: &[u8], path: &[&[u8; 4]], start: usize, end: usize) -> Option<BoxRef> {
     let (target, rest) = path.split_first()?;
@@ -96,7 +109,7 @@ impl Run {
         self.sizes.iter().map(|&s| s as u64).sum()
     }
     pub fn end(&self) -> u64 {
-        self.start + self.nbytes()
+        self.start.saturating_add(self.nbytes())
     }
     /// Slice this run's samples out of `data` (which starts at absolute `data_base`).
     pub fn split(&self, data: &[u8], data_base: u64) -> Option<Vec<Vec<u8>>> {
@@ -199,7 +212,7 @@ pub fn runs_in_moof(buf: &[u8], moof_local: usize, base_abs: u64) -> Option<(Vec
         for tr in all_boxes(buf, b"trun", traf.body(), traf.end()) {
             let (doff, sizes) = parse_trun(buf, tr, t.default_sample_size)?;
             let anchor = if t.default_base_is_moof { moof_abs } else { t.base_data_offset.unwrap_or(0) };
-            let start = (anchor as i64 + doff.unwrap_or(0) as i64).max(0) as u64;
+            let start = anchor.saturating_add_signed(doff.unwrap_or(0) as i64);
             runs.push(Run { track_id: t.track_id, start, sizes });
         }
     }
@@ -367,13 +380,17 @@ pub fn progressive_audio(moov: &[u8]) -> Option<ProgressiveAudio> {
         };
         let p = full(b"stsz")?;
         let (fixed, count) = (be32(moov, p)?, be32(moov, p + 4)? as usize);
+        // a damaged table must not ask for gigabytes (50 h of AAC is ~8 M samples)
+        if count > 20_000_000 {
+            return None;
+        }
         let sizes: Vec<u32> = if fixed != 0 { vec![fixed; count] } else { (0..count).map(|i| be32(moov, p + 8 + i * 4)).collect::<Option<_>>()? };
         let p = full(b"stsc")?;
         // (first chunk, samples per chunk)
         let stsc: Vec<(u32, u32)> = (0..be32(moov, p)? as usize)
             .map(|i| Some((be32(moov, p + 4 + i * 12)?, be32(moov, p + 8 + i * 12)?)))
             .collect::<Option<_>>()?;
-        let mut samples = Vec::with_capacity(count);
+        let mut samples = Vec::with_capacity(count.min(1 << 20));
         for (k, &(first, per)) in stsc.iter().enumerate() {
             let last = stsc.get(k + 1).map_or(offsets.len(), |e| (e.0 as usize).saturating_sub(1));
             for chunk in (first as usize).checked_sub(1)?..last {
@@ -486,6 +503,19 @@ mod tests {
         let runs = iter_segment_runs(&seg);
         let audio: Vec<Vec<u8>> = runs.iter().filter(|r| r.track_id == 1).flat_map(|r| r.split(&seg, 0).unwrap()).collect();
         assert_eq!(audio, vec![a1.to_vec(), a2.to_vec(), vec![3u8; 5]]);
+    }
+
+    /// B-8: a window ending inside the moof still tells how long the moof is.
+    #[test]
+    fn moof_larger_than_the_window() {
+        let seg = fragment(&[&[1u8; 10]], &[9u8; 100]);
+        let whole = find_moof(&seg).unwrap();
+        assert_eq!(find_moof(&seg[..40]), Some(whole));
+        assert!(whole.end() > 40);
+        let mut later = bx(b"styp", &[0; 8]);
+        later.extend(&seg);
+        assert_eq!(find_moof(&later[..40]).map(|b| (b.start, b.size)), Some((16, whole.size)));
+        assert_eq!(find_moof(&bx(b"free", &[0; 100])[..40]), None);
     }
 
     #[test]

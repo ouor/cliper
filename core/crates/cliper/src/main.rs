@@ -416,7 +416,7 @@ async fn run() -> Result<()> {
             let spec = ExportSpec {
                 source_mp4: video.unwrap_or_else(|| clip_dir.join("source.mp4")),
                 orig_wav: clip_dir.join("orig.wav"),
-                vocals_wav: clip_dir.join("vocals.wav"),
+                vocals_wav: Some(clip_dir.join("vocals.wav")),
                 audio_override: None,
                 override_offset: 0.0,
                 video_offset: 0.0,

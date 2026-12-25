@@ -51,6 +51,10 @@ pub struct Project {
     /// for newly separated ranges, so a deleted suggestion never comes back
     #[serde(default)]
     pub talk_scanned: Vec<(f64, f64)>,
+    /// separated, but the search for talk failed or was cancelled: searched
+    /// again with the next separation (C-3)
+    #[serde(default)]
+    pub talk_pending: Vec<(f64, f64)>,
     /// 📌 keep: cleanup refuses this project unless forced
     #[serde(default)]
     pub pinned: bool,
@@ -411,6 +415,7 @@ impl Project {
             stems: Vec::new(),
             talk: Vec::new(),
             talk_scanned: Vec::new(),
+            talk_pending: Vec::new(),
             pinned: false,
             vod: None,
             last_error: None,

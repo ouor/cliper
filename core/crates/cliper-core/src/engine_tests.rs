@@ -196,6 +196,7 @@ fn source_info(container: crate::source::Container) -> crate::source::SourceInfo
         notes: Vec::new(),
         notices: Vec::new(),
         audio_tracks: Vec::new(),
+        fingerprint: None,
     }
 }
 
@@ -511,6 +512,7 @@ async fn audio_window_is_sample_exact_on_adts() {
         notes: Vec::new(),
         notices: Vec::new(),
         audio_tracks: Vec::new(),
+        fingerprint: None,
     });
     p.audio = Some(project::AudioState {
         file: "audio.aac".into(),
@@ -931,4 +933,150 @@ fn cookies_of_two_platforms_are_kept_and_sent_apart() {
     jar.set(None).unwrap();
     assert!(CookieJar::load(&root).get().is_none());
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// C-4: the broadcast's audio and playlist end a few ms apart; such a sliver is
+/// silence, a real hole is an error.
+#[tokio::test]
+async fn slivers_at_the_ends_are_silence() {
+    let (eng, _rx, root) = engine("edges");
+    let mut p = eng.store.create("e1", "test").unwrap();
+    p.source = Some(source_info(crate::source::Container::Ts));
+    p.audio = Some(audio_state("audio.aac", vec![375; 10]));
+    p.stems.push(fake_span(&eng, "e1", "a", 0.02, 79.94));
+    eng.store.save(&mut p).unwrap();
+    let p = eng.get("e1").unwrap();
+    let (o, v) = eng.read_stems(&p, 0.0, 80.0).unwrap();
+    assert_eq!((o.len(), v.len()), (80 * 48000 * 2, 80 * 48000 * 2));
+    assert_eq!((o[0], o[48000 * 2]), (0.0, 0.1));
+    // written in pieces: the same
+    let (a, b) = (root.join("o.wav"), root.join("v.wav"));
+    eng.write_stems(&p, 0.0, 80.0, &a, &b, &CancellationToken::new()).unwrap();
+    assert_eq!(wav::read_f32(&a).unwrap().samples, o);
+    let mut p2 = p.clone();
+    p2.stems[0].end = 70.0;
+    assert_eq!(eng.read_stems(&p2, 0.0, 80.0).unwrap_err().code, "PRECONDITION");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// E-19: video that doesn't play is taken away only when it can be fetched again.
+#[tokio::test]
+async fn refetching_replaces_only_the_video_around_a_point() {
+    let (eng, _rx, root) = engine("refetch");
+    let mut p = eng.store.create("r1", "test").unwrap();
+    p.source = Some(source_info(crate::source::Container::Ts));
+    p.audio = Some(audio_state("audio.aac", vec![375; 10]));
+    eng.store.save(&mut p).unwrap();
+    let dir = eng.store.dir("r1");
+    let seg = |i: usize| vstore::segment_path(&dir, 0, i, crate::source::Container::Ts);
+    std::fs::create_dir_all(seg(0).parent().unwrap()).unwrap();
+    for i in 0..10 {
+        std::fs::write(seg(i), b"x").unwrap();
+    }
+    let _ = eng.video_state("r1").unwrap();
+    eng.with_ps("r1", |ps| ps.vod_gone = true).unwrap();
+    assert_eq!(eng.drop_segments_at("r1", 40.0).unwrap_err().code, "VOD_GONE");
+    assert!((0..10).all(|i| seg(i).is_file()));
+    eng.with_ps("r1", |ps| ps.vod_gone = false).unwrap();
+    // segments of 8 s: 30–50 s touches 3, 4, 5, 6
+    let r = eng.drop_segments_at("r1", 40.0).unwrap();
+    assert_eq!((0..10).filter(|&i| !seg(i).is_file()).collect::<Vec<_>>(), vec![3, 4, 5, 6]);
+    assert!((r[0].0 - 24.0).abs() < 0.5 && (r[0].1 - 56.0).abs() < 0.5, "{r:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// D-07: a new recording saved over the old one is another project.
+#[tokio::test]
+async fn overwritten_recording_gets_its_own_project() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (eng, _rx, root) = engine("overwrite");
+    let f = root.join("rec.wav");
+    let x = noise(20.0, 48000);
+    wav::write_f32(&f, 48000, 2, &x[..15 * 96000]).unwrap();
+    let a = eng.create(f.to_str().unwrap()).await.unwrap();
+    // still being recorded: the same project
+    wav::write_f32(&f, 48000, 2, &x).unwrap();
+    assert_eq!(eng.create(f.to_str().unwrap()).await.unwrap().id, a.id);
+    let y: Vec<f32> = x.iter().rev().copied().collect();
+    wav::write_f32(&f, 48000, 2, &y).unwrap();
+    assert_eq!(eng.job_fetch_audio(&a.id).unwrap_err().code, "FILE_CHANGED");
+    let b = eng.create(f.to_str().unwrap()).await.unwrap();
+    assert_ne!(a.id, b.id);
+    assert_eq!(eng.create(f.to_str().unwrap()).await.unwrap().id, b.id);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// D-04, D-10, D-11, JA-21: projects in other places, and ones that don't open.
+#[tokio::test]
+async fn other_locations_offline_in_use_and_broken() {
+    let (eng, _rx, root) = engine("places");
+    let drive = root.with_extension("drive");
+    let other = drive.join("projects");
+    let there = Store::new(&other);
+    let mut p = there.create("chzzk-77", "77").unwrap();
+    p.source = Some(source_info(crate::source::Container::Ts));
+    p.settings.margin_before = -500.0;
+    p.songs = vec![song(1.0, 2.0), song(-5.0, 1e300)];
+    there.save(&mut p).unwrap();
+    std::fs::create_dir_all(other.join("bad")).unwrap();
+    std::fs::write(other.join("bad/project.json"), b"{ oops").unwrap();
+    eng.add_root(&other).unwrap();
+    let q = eng.get("chzzk-77").unwrap();
+    assert_eq!((q.settings.margin_before, q.songs.len()), (30.0, 1));
+    let pr = eng.problems();
+    assert_eq!((pr.broken.len(), pr.broken[0].name.as_str(), pr.offline.len()), (1, "bad", 0));
+    // another engine owns that folder
+    #[cfg(windows)]
+    {
+        let lk = crate::prefs::lock_root(&other).unwrap();
+        assert_eq!(eng.set_pinned("chzzk-77", true).await.unwrap_err().code, "ROOT_IN_USE");
+        drop(lk);
+        eng.set_pinned("chzzk-77", true).await.unwrap();
+    }
+    // the drive goes away: a new engine still knows what was there
+    drop(eng);
+    let away = root.with_extension("away");
+    std::fs::rename(&drive, &away).unwrap();
+    let (tx, _rx2) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = EngineConfig { projects_root: root.clone(), models_dir: root.join("models"), prefer_cpu: true, keep_awake: Some(false), prefs_path: None };
+    let eng = Engine::new(cfg, tx);
+    assert_eq!(eng.create("77").await.unwrap_err().code, "LOCATION_OFFLINE");
+    assert_eq!(eng.problems().offline.len(), 1);
+    for d in [&root, &away] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// B-10: the video's media clock jumps by 2 s in the middle of the broadcast;
+/// what comes after the jump is lined up on its own.
+#[tokio::test]
+async fn alignment_follows_a_jump_of_the_media_clock() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (eng, _rx, root) = engine("jump");
+    let mut p = eng.store.create("j1", "test").unwrap();
+    let wavp = root.join("src.wav");
+    let x = noise(80.0, 48000);
+    wav::write_f32(&wavp, 48000, 2, &x).unwrap();
+    let aac = eng.store.path("j1", "audio.aac");
+    encode(&wavp, &aac, &["-c:a", "aac", "-b:a", "160k", "-f", "adts"]);
+    let frames = adts_index(&aac).unwrap().len() as u32;
+    p.source = Some(source_info(crate::source::Container::Ts));
+    let mut st = audio_state("audio.aac", vec![375; 10]);
+    st.index.frames[9] = frames - 375 * 9;
+    p.audio = Some(st);
+    eng.store.save(&mut p).unwrap();
+    let dir = eng.store.dir("j1");
+    for i in 0..10usize {
+        let seg = vstore::segment_path(&dir, 0, i, crate::source::Container::Ts);
+        std::fs::create_dir_all(seg.parent().unwrap()).unwrap();
+        let (ss, off) = ((i * 8).to_string(), (i * 8 + if i >= 5 { 2 } else { 0 }).to_string());
+        encode(&wavp, &seg, &["-ss", &ss, "-t", "8", "-c:a", "aac", "-b:a", "160k", "-output_ts_offset", &off, "-f", "mpegts"]);
+    }
+    let (a, b) = (eng.align_at("j1", 0, 0).unwrap().m, eng.align_at("j1", 0, 6).unwrap().m);
+    assert!((b - a - 2.0).abs() < 0.05, "{a} {b}");
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -100,6 +100,11 @@ pub struct SourceInfo {
     /// local recordings: audio streams in file order (`settings.audio_track` indexes this)
     #[serde(default)]
     pub audio_tracks: Vec<AudioTrack>,
+    /// local recordings: tells this file from another one saved under the same
+    /// name later (see `local::fingerprint`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

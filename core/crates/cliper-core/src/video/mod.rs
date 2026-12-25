@@ -246,10 +246,14 @@ impl PState {
     pub fn choose_variant(&self, i: usize, preferred: usize, queued: &std::collections::BTreeSet<usize>) -> usize {
         let walk = |mut j: usize, step: isize| -> Option<usize> {
             for _ in 0..100_000 {
-                if self.have.contains_key(&j) || self.fetching.contains_key(&j) {
+                let have = self.have.contains_key(&j);
+                // a lower copy standing in for a broken segment says nothing
+                // about its neighbours: look past it (B-12)
+                let stand_in = have && self.idx.substitutes.contains(&j);
+                if !stand_in && (have || self.fetching.contains_key(&j)) {
                     return self.usable_variant_of(j);
                 }
-                if !queued.contains(&j) {
+                if !stand_in && !queued.contains(&j) {
                     return None;
                 }
                 j = j.checked_add_signed(step)?;
@@ -600,6 +604,21 @@ mod tests {
         // all at once gives the same answers (R-12)
         let all = p.choose_variants(&[0, 6, 8], 1, &q);
         assert_eq!((all[&0], all[&6], all[&8]), (1, 2, 2));
+    }
+
+    #[test]
+    fn a_substituted_segment_does_not_lower_the_rest() {
+        // B-12: segment 4 was only available at rendition 1
+        let mut p = ps();
+        p.idx.requests.push(req("r", vec![(0.0, 40.0)], Priority::User, 1));
+        for i in 0..4 {
+            p.have.insert(i, Have { kind: HaveKind::Raw(0), bytes: 1 });
+        }
+        p.have.insert(4, Have { kind: HaveKind::Raw(1), bytes: 1 });
+        let q = p.queued();
+        assert_eq!(p.choose_variant(5, 0, &q), 1);
+        p.idx.substitutes.insert(4);
+        assert_eq!(p.choose_variant(5, 0, &q), 0);
     }
 
     #[test]

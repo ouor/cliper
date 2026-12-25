@@ -31,4 +31,9 @@ notices: Array<Note>,
 /**
  * local recordings: audio streams in file order (`settings.audio_track` indexes this)
  */
-audio_tracks: Array<AudioTrack>, };
+audio_tracks: Array<AudioTrack>, 
+/**
+ * local recordings: tells this file from another one saved under the same
+ * name later (see `local::fingerprint`)
+ */
+fingerprint?: string, };
