@@ -8,6 +8,7 @@
 import { create } from "zustand";
 import type { Mute } from "@ipc/generated/Mute";
 import type { Project } from "@ipc/generated/Project";
+import type { ProjectProblems } from "@ipc/generated/ProjectProblems";
 import type { ProjectSummary } from "@ipc/generated/ProjectSummary";
 import type { Settings } from "@ipc/generated/Settings";
 import type { Song } from "@ipc/generated/Song";
@@ -42,6 +43,9 @@ interface HistoryEntry {
   atomic?: boolean;
   before: Map<string, Song | null>;
   after: Map<string, Song | null>;
+  /** a held nudge key: edits with the same key right after each other are one step (JA-26) */
+  merge?: string;
+  at?: number;
 }
 interface History {
   undo: HistoryEntry[];
@@ -50,6 +54,8 @@ interface History {
 
 interface ProjectsStore {
   summaries: ProjectSummary[];
+  /** projects that don't open and places that can't be reached */
+  problems: ProjectProblems | null;
   listLoaded: boolean;
   /** displayed state = engine state + pending ops */
   projects: Record<string, Project>;
@@ -61,6 +67,7 @@ interface ProjectsStore {
 
 export const useProjects = create<ProjectsStore>(() => ({
   summaries: [],
+  problems: null,
   listLoaded: false,
   projects: {},
   pending: {},
@@ -75,13 +82,18 @@ interface PendingOp {
   history?: HistoryEntry;
   /** one songs.set even when only one song changed (U-10) */
   atomic?: boolean;
+  /** being sent: a merged edit needs its own op from here on */
+  started?: boolean;
 }
+
+/** settings changes not answered yet, oldest first (shown on top of the engine's) */
+const pendingSettings: Record<string, Partial<Settings>[]> = {};
 
 const engineState: Record<string, Project> = {};
 /** QA counters (exposed on window.__cliper) */
 export const syncStats = { ops: 0, calls: 0, conflicts: 0 };
 const pendingOps: Record<string, PendingOp[]> = {};
-const chains: Record<string, Promise<void>> = {};
+const chains: Record<string, Promise<boolean>> = {};
 /** client id → engine id (song.add / mute.upsert assign their own ids) */
 const aliases: Record<string, Map<string, string>> = {};
 
@@ -144,8 +156,10 @@ function display(pid: string) {
       /* an op that no longer applies is dropped when it runs */
     }
   }
+  const sets = pendingSettings[pid] ?? [];
+  const settings = sets.length ? Object.assign({}, e.settings, ...sets) : e.settings;
   useProjects.setState((s) => ({
-    projects: { ...s.projects, [pid]: songs === e.songs ? e : { ...e, songs } },
+    projects: { ...s.projects, [pid]: songs === e.songs && !sets.length ? e : { ...e, songs, settings } },
     pending: { ...s.pending, [pid]: pendingOps[pid]?.length ?? 0 },
   }));
 }
@@ -199,6 +213,7 @@ function setEngine(p: Project): boolean {
 export function resetProjectState(id: string) {
   delete engineState[id];
   pendingOps[id] = [];
+  pendingSettings[id] = [];
   aliases[id]?.clear();
   // everything else keyed by this id (U-12): UI state, video state, top-up watch, ensure keys
   useProjects.setState((s) => {
@@ -228,6 +243,7 @@ export async function refreshList() {
     // the listing says which folder each id is shown from (U-13)
     for (const s of summaries) showDir(s.id, s.dir);
     useProjects.setState({ summaries, listLoaded: true });
+    useProjects.setState({ problems: await call("project.problems", {}) });
   } catch {
     useProjects.setState({ listLoaded: true });
   }
@@ -332,14 +348,16 @@ function editable(s: Song) {
   return o;
 }
 
-async function runOp(pid: string, op: PendingOp) {
+/** false = not saved (already told the user). */
+async function runOp(pid: string, op: PendingOp): Promise<boolean> {
+  op.started = true;
   syncStats.ops++;
   try {
     for (let attempt = 0; ; attempt++) {
       try {
         const target = op.apply(clone(engineState[pid].songs));
         await syncSongs(pid, target, op.atomic);
-        return;
+        return true;
       } catch (e) {
         if (e instanceof EngineError && e.engineCode === "CONFLICT" && attempt < 3) {
           // someone (usually a job) changed the project: re-apply onto the fresh state
@@ -366,18 +384,24 @@ async function runOp(pid: string, op: PendingOp) {
     } catch {
       /* engine down */
     }
+    return false;
   } finally {
     pendingOps[pid] = (pendingOps[pid] ?? []).filter((x) => x !== op);
     display(pid);
   }
 }
 
-function enqueue(pid: string, op: PendingOp): Promise<void> {
-  (pendingOps[pid] ??= []).push(op);
-  display(pid);
-  const next = (chains[pid] ?? Promise.resolve()).then(() => runOp(pid, op));
+/** One write at a time per project, in order. */
+function chain(pid: string, run: () => Promise<boolean>): Promise<boolean> {
+  const next = (chains[pid] ?? Promise.resolve(true)).then(run, run);
   chains[pid] = next;
   return next;
+}
+
+function enqueue(pid: string, op: PendingOp): Promise<boolean> {
+  (pendingOps[pid] ??= []).push(op);
+  display(pid);
+  return chain(pid, () => runOp(pid, op));
 }
 
 function touched(before: Song[], after: Song[]): [Map<string, Song | null>, Map<string, Song | null>] {
@@ -437,15 +461,32 @@ function restore(pid: string, to: Map<string, Song | null>, from: Map<string, So
 /**
  * Edit the song list optimistically. `fn` receives a deep copy of the current songs and returns
  * the new list; it may run again on a fresher state (CONFLICT), so it must be a pure edit.
+ * Resolves to false when it could not be saved (already told the user). `merge`: edits with the
+ * same key within a second are one undo step and, while waiting, one save.
  */
-export function editSongs(id: string, label: string, fn: (songs: Song[]) => Song[], opts: { atomic?: boolean } = {}): Promise<void> {
+export function editSongs(id: string, label: string, fn: (songs: Song[]) => Song[], opts: { atomic?: boolean; merge?: string } = {}): Promise<boolean> {
   const p = getProject(id);
-  if (!p) return Promise.resolve();
+  if (!p) return Promise.resolve(false);
   const before = p.songs;
   const after = fn(clone(before));
   const [hb, ha] = touched(before, after);
-  if (hb.size === 0) return Promise.resolve();
-  const entry: HistoryEntry = { label, before: hb, after: ha, atomic: opts.atomic };
+  if (hb.size === 0) return Promise.resolve(true);
+  const last = useProjects.getState().history[id]?.undo.at(-1);
+  if (opts.merge && last?.merge === opts.merge && performance.now() - last.at! < 1000) {
+    for (const [k, v] of hb) if (!last.before.has(k)) last.before.set(k, v);
+    for (const [k, v] of ha) last.after.set(k, v);
+    last.at = performance.now();
+    useProjects.setState((s) => ({ history: { ...s.history, [id]: { undo: s.history[id].undo, redo: [] } } }));
+    const waiting = pendingOps[id]?.at(-1);
+    if (waiting?.history === last && !waiting.started) {
+      const first = waiting.apply;
+      waiting.apply = (songs) => fn(first(songs));
+      display(id);
+      return chains[id];
+    }
+    return enqueue(id, { label, apply: fn, history: last, atomic: opts.atomic });
+  }
+  const entry: HistoryEntry = { label, before: hb, after: ha, atomic: opts.atomic, merge: opts.merge, at: performance.now() };
   useProjects.setState((s) => {
     const h = s.history[id] ?? { undo: [], redo: [] };
     return { history: { ...s.history, [id]: { undo: [...h.undo.slice(-99), entry], redo: [] } } };
@@ -454,13 +495,13 @@ export function editSongs(id: string, label: string, fn: (songs: Song[]) => Song
 }
 
 /** Mutate a single song (ids are resolved at sync time). */
-export function editSong(id: string, songId: string, label: string, fn: (s: Song) => void): Promise<void> {
+export function editSong(id: string, songId: string, label: string, fn: (s: Song) => void, opts: { merge?: string } = {}): Promise<boolean> {
   return editSongs(id, label, (songs) => {
     const sid = rid(id, songId);
     const s = songs.find((x) => x.id === sid || x.id === songId);
     if (s) fn(s);
     return songs;
-  });
+  }, opts);
 }
 
 export function undo(id: string): string | null {
@@ -486,20 +527,26 @@ export function clearHistory(id: string) {
   useProjects.setState((s) => ({ history: { ...s.history, [id]: { undo: [], redo: [] } } }));
 }
 
-/** false = not saved (already told the user). */
-export async function updateProjectSettings(id: string, patch: Partial<Settings>): Promise<boolean> {
-  const p = engineState[id] ?? getProject(id);
-  if (!p) return false;
-  const settings = { ...p.settings, ...patch };
-  useProjects.setState((s) => ({ projects: { ...s.projects, [id]: { ...s.projects[id], settings } } }));
-  try {
-    setEngine(await call("project.update_settings", { id, settings }));
-    return true;
-  } catch (e) {
-    toast(`설정을 저장하지 못했어요. ${friendly(e).title}`, { kind: "error" });
-    await call("project.get", { id }).then(setEngine, () => {});
-    return false;
-  }
+/** false = not saved (already told the user). Changes are saved in order, each on the latest settings. */
+export function updateProjectSettings(id: string, patch: Partial<Settings>): Promise<boolean> {
+  if (!engineState[id] && !getProject(id)) return Promise.resolve(false);
+  (pendingSettings[id] ??= []).push(patch);
+  display(id);
+  return chain(id, async () => {
+    try {
+      const p = engineState[id] ?? getProject(id);
+      if (!p) return false;
+      setEngine(await call("project.update_settings", { id, settings: { ...p.settings, ...patch } }));
+      return true;
+    } catch (e) {
+      toast(`설정을 저장하지 못했어요. ${friendly(e).title}`, { kind: "error" });
+      await call("project.get", { id }).then(setEngine, () => {});
+      return false;
+    } finally {
+      pendingSettings[id] = (pendingSettings[id] ?? []).filter((x) => x !== patch);
+      display(id);
+    }
+  });
 }
 
 // ── app-side per-project state (persisted in userData/state.json) ──

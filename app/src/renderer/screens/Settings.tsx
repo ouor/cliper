@@ -1,11 +1,12 @@
 // S7 설정.
-import { useEffect, useState, type ReactNode } from "react";
+import { openPath } from "@/lib/files";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Cookie, Copy, Cpu, Download, Film, FolderOpen, HardDrive, Info, Keyboard, Mic2, RotateCcw, Scissors, Search, Settings2, Upload, X } from "lucide-react";
 import { StorageTab } from "./Storage";
 import { MarginPicker } from "./workspace/VideoControls";
 import { useApp, updateSettings, toast, ask, applyTheme, type SettingsTab } from "@/state/app";
 import { getProject } from "@/state/projects";
-import { KEY_ACTIONS, comboFromEvent, keysFor, prettyKey, SCOPE_LABEL, type KeyScope } from "@/lib/keys";
+import { KEY_ACTIONS, comboFromEvent, keyConflicts, keysFor, prettyKey, SCOPE_LABEL, type KeyScope } from "@/lib/keys";
 import { DESC_VARS, SENSITIVITY_LABEL, renderDescription } from "@/lib/song";
 import { applyDefaultSettings } from "@/lib/pipeline";
 import { call } from "@/lib/rpc";
@@ -50,7 +51,7 @@ function Num({ value, onChange, min, max, step = 1, unit, width = 80 }: { value:
         onChange={(e) => setT(e.target.value)}
         onBlur={() => {
           const v = Number(t);
-          if (t !== null && Number.isFinite(v)) onChange(Math.max(min, Math.min(max, Math.round(v / step) * step)));
+          if (t?.trim() && Number.isFinite(v)) onChange(Math.max(min, Math.min(max, Math.round(v / step) * step)));
           setT(null);
         }}
         onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
@@ -93,7 +94,7 @@ function KeysTab() {
       e.stopPropagation();
       if (e.key === "Escape") return setCapture(null);
       const combo = comboFromEvent(e);
-      if (!combo || ["Ctrl", "Alt", "Shift"].includes(combo)) return;
+      if (!combo) return;
       void updateSettings({ keymap: { ...keymap, [capture]: combo } });
       setCapture(null);
     };
@@ -115,9 +116,13 @@ function KeysTab() {
           {KEY_ACTIONS.filter((a) => a.scope === sc).map((a) => {
             const id = `${a.scope}:${a.id}`;
             const changed = !!keymap[id];
+            const clash = keyConflicts(a, keymap);
             return (
               <div key={id} className="key-row">
-                <span className="grow">{a.label}</span>
+                <span className="grow">
+                  {a.label}
+                  {clash.length > 0 && <div className="hint err-text">'{clash.map((b) => b.label).join("', '")}'와(과) 같은 키예요. 둘 중 하나만 동작하니 한쪽을 바꿔 주세요.</div>}
+                </span>
                 {capture === id ? (
                   <span className="tag accent">새 키를 누르세요…</span>
                 ) : (
@@ -152,6 +157,13 @@ export function SettingsScreen() {
   const route = useApp((s) => s.route);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const close = () => useApp.setState({ overlay: null });
+  // keys (Esc, Tab) belong to this window while it is open (E-12)
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const before = document.activeElement as HTMLElement | null;
+    box.current?.focus();
+    return () => before?.focus?.();
+  }, []);
   const set = (patch: Partial<typeof st>) => void updateSettings(patch);
   const sampleProject = route.name === "workspace" ? getProject(route.projectId) : undefined;
   const sampleSong = sampleProject?.songs.find((s) => s.enabled);
@@ -193,10 +205,12 @@ export function SettingsScreen() {
         return a ? `v${a.version} installed=${a.installed} needed=${a.needed} dir=${a.dir}` : "n/a";
       })()}`,
       `projects: ${st.projectsRoot}`,
-    ].join("\n");
+    ]
+      .join("\n")
+      .replace(/([\\/]Users[\\/])[^\\/;\n]+/gi, "$1<사용자>"); // the account name is often a real name (E-18)
 
   return (
-    <div className="settings-overlay" onKeyDown={(e) => e.key === "Escape" && close()}>
+    <div ref={box} tabIndex={-1} style={{ outline: "none" }} className="settings-overlay" onKeyDown={(e) => e.key === "Escape" && close()}>
       <div className="settings">
         <nav className="set-nav">
           <div className="set-nav-title">설정</div>
@@ -224,7 +238,7 @@ export function SettingsScreen() {
                     <button className="btn sm subtle" onClick={() => void changeRoot()}>
                       <FolderOpen size={13} /> 바꾸기
                     </button>
-                    <button className="btn sm ghost" onClick={() => st.projectsRoot && void window.cliper.openPath(st.projectsRoot)}>
+                    <button className="btn sm ghost" onClick={() => st.projectsRoot && void openPath(st.projectsRoot)}>
                       열기
                     </button>
                   </span>
@@ -466,7 +480,7 @@ export function SettingsScreen() {
                 </Row>
                 <Row label="로그와 진단">
                   <span className="row">
-                    <button className="btn sm subtle" onClick={() => void window.cliper.logDir().then((d) => window.cliper.openPath(d))}>
+                    <button className="btn sm subtle" onClick={() => void window.cliper.logDir().then((d) => openPath(d))}>
                       <FolderOpen size={13} /> 로그 폴더 열기
                     </button>
                     <button

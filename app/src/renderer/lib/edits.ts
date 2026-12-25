@@ -45,15 +45,29 @@ export async function addSong(pid: string, start: number, end: number, title = "
   const a = Math.max(0, Math.min(start, end));
   const b = Math.min(dur, Math.max(start, end));
   if (b - a < MIN_SONG) return;
+  // A twice, or a candidate that is a song already (JA-27)
+  const hit = p?.songs.find((s) => s.enabled && Math.min(s.end, b) - Math.max(s.start, a) > 1);
+  if (hit) {
+    const r = await ask({
+      title: "이미 있는 곡과 겹쳐요",
+      body: `추가하려는 ${fmtTime(a, 0)} ~ ${fmtTime(b, 0)}이(가) '${songTitle(hit)}' (${fmtTime(hit.start, 0)} ~ ${fmtTime(hit.end, 0)})과(와) 겹쳐요.`,
+      icon: "question",
+      buttons: [
+        { id: "cancel", label: "추가하지 않기", kind: "primary" },
+        { id: "ok", label: "그래도 추가", kind: "ghost" },
+      ],
+    });
+    if (r !== "ok") return;
+  }
   const song = makeSong(a, b, title);
   const synced = editSongs(pid, "곡 추가", (songs) => [...songs, song]);
   useWs.setState({ selected: song.id, multi: [], pendingRange: null, candidate: null });
-  await synced;
+  if (!(await synced)) return;
   toast(`곡을 추가했어요 (${fmtTime(a, 0)} ~ ${fmtTime(b, 0)}).`, { kind: "ok" });
 }
 
 /** Typed boundary changes that alter the length a lot are confirmed (시/분 착오 방지). */
-export async function setEdge(pid: string, songId: string, edge: "start" | "end", t: number, opts: { typed?: boolean; label?: string } = {}) {
+export async function setEdge(pid: string, songId: string, edge: "start" | "end", t: number, opts: { typed?: boolean; label?: string; merge?: boolean } = {}) {
   const p = getProject(pid);
   const s = p?.songs.find((x) => x.id === songId);
   if (!p || !s) return;
@@ -83,7 +97,7 @@ export async function setEdge(pid: string, songId: string, edge: "start" | "end"
   useWs.setState({ lastEdge: edge });
   await editSong(pid, songId, opts.label ?? (edge === "start" ? "곡 시작 바꾸기" : "곡 끝 바꾸기"), (x) => {
     x[edge] = v;
-  });
+  }, { merge: opts.merge ? `edge:${songId}:${edge}` : undefined });
 }
 
 export function nextUnreviewed(pid: string, after?: string): string | null {
@@ -108,9 +122,10 @@ export async function confirmSong(pid: string, songId: string) {
 export async function toggleExclude(pid: string, songId: string) {
   const s = getProject(pid)?.songs.find((x) => x.id === songId);
   if (!s) return;
-  await editSong(pid, songId, s.enabled ? "제외" : "복원", (x) => {
-    x.enabled = !x.enabled;
+  const saved = await editSong(pid, songId, s.enabled ? "제외" : "복원", (x) => {
+    x.enabled = !s.enabled;
   });
+  if (!saved) return;
   toast(s.enabled ? `'${songTitle(s)}'을(를) 제외했어요. 목록 아래 "제외됨"에서 언제든 되돌릴 수 있어요.` : "곡을 복원했어요.", {
     kind: "info",
     action: s.enabled ? { label: "되돌리기", run: () => void toggleExclude(pid, songId) } : undefined,
@@ -160,7 +175,7 @@ export async function splitSong(pid: string, songId: string, t: number) {
     return [...songs, b];
   });
   useWs.setState({ selected: b.id, multi: [] });
-  await synced;
+  if (!(await synced)) return;
   toast(`곡을 ${fmtTime(t, 1)}에서 나눴어요.`, { kind: "ok" });
 }
 
@@ -186,7 +201,7 @@ export async function mergeSongs(pid: string, ids: string[]) {
     return songs.filter((x) => !rest.some((r) => rid(pid, r.id) === x.id));
   });
   useWs.setState({ selected: first.id, multi: [] });
-  await synced;
+  if (!(await synced)) return;
   toast(`곡 ${list.length}개를 합쳤어요.`, { kind: "ok" });
 }
 
@@ -256,11 +271,12 @@ export async function endSongHere(pid: string, songId: string, muteId: string) {
     toast("곡 앞쪽 구간에서는 곡을 끝낼 수 없어요.", { kind: "warn" });
     return;
   }
-  await editSong(pid, songId, "여기서 곡 끝내기", (x) => {
+  const saved = await editSong(pid, songId, "여기서 곡 끝내기", (x) => {
     x.end = Math.min(x.end, m.start);
     x.fade_out = END_FADE;
     x.mutes = x.mutes.filter((y) => y.id !== rid(pid, muteId) && y.start < x.end);
   });
+  if (!saved) return;
   toast(`곡 끝을 ${fmtTime(m.start, 1)}로 옮겼어요. 이 곡은 내보낼 때 ${END_FADE}초 동안 페이드 아웃돼요.`, {
     kind: "ok",
     action: { label: "되돌리기 Ctrl+Z", run: () => void undo(pid) },
@@ -288,20 +304,16 @@ export async function deleteSuggestions(pid: string, songIds: string[], label = 
   const ids = new Set(gone.flatMap((m) => [m.id, rid(pid, m.id)]));
   const sel = useWs.getState().selectedMute;
   if (sel && gone.some((m) => m.id === sel)) useWs.setState({ selectedMute: null });
-  try {
-    await editSongs(
-      pid,
-      label,
-      (songs) => {
-        for (const s of songs) if (want.has(s.id)) s.mutes = s.mutes.filter((m) => !ids.has(m.id));
-        return songs;
-      },
-      { atomic: true },
-    );
-  } catch {
-    return; // the edit's own error toast says why; nothing was deleted
-  }
-  if (getProject(pid)?.songs.some((s) => s.mutes.some((m) => ids.has(m.id)))) return; // failed and rolled back
+  const saved = await editSongs(
+    pid,
+    label,
+    (songs) => {
+      for (const s of songs) if (want.has(s.id)) s.mutes = s.mutes.filter((m) => !ids.has(m.id));
+      return songs;
+    },
+    { atomic: true },
+  );
+  if (!saved) return; // the edit's own error toast says why; nothing was deleted
   toast(`확인 전 제안 ${gone.length}개를 지웠어요${songsHit > 1 ? ` (${songsHit}곡)` : ""}. 확인한 구간과 직접 만든 구간은 그대로예요.`, {
     kind: "ok",
     action: { label: "되돌리기 Ctrl+Z", run: () => void undo(pid) },

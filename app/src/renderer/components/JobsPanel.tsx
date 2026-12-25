@@ -162,7 +162,7 @@ export function JobsPanel() {
                   <span className="job-title ellipsis">{(q.project_id && titleOf(q.project_id)) || q.input}</span>
                   <span className="spacer" />
                   {(q.status === "waiting" || q.status === "running") && (
-                    <button className="btn xs ghost" onClick={() => void call("queue.cancel", { entry_id: q.id })}>
+                    <button className="btn xs ghost" onClick={() => void call("queue.cancel", { entry_id: q.id }).catch((e) => toast(friendly(e).title, { kind: "error" }))}>
                       취소
                     </button>
                   )}
@@ -269,7 +269,7 @@ function VideoRow({ pid }: { pid: string }) {
           <div className="row">
             <span className="err grow">받지 못한 영상 {fmtDurationKo(vs.failed_sec)}{vs.ranges.find((r) => r.state === "failed")?.code === "NETWORK" ? " · 연결이 끊겼어요" : ""}</span>
             {p?.vod?.status !== "gone" && (
-              <button className="btn xs subtle" onClick={() => void call("video.retry", { id: pid }).catch(() => {})}>
+              <button className="btn xs subtle" onClick={() => void call("video.retry", { id: pid }).catch((e) => toast(friendly(e).title, { kind: "error" }))}>
                 <RotateCw size={12} /> 다시 시도
               </button>
             )}

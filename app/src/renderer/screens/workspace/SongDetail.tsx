@@ -3,7 +3,7 @@ import { AlertTriangle, ArrowDownToLine, Check, Combine, Download, Headphones, P
 import type { Project } from "@ipc/generated/Project";
 import type { Song } from "@ipc/generated/Song";
 import { useWs } from "@/state/ws";
-import { useApp } from "@/state/app";
+import { toast, useApp } from "@/state/app";
 import { editSong } from "@/state/projects";
 import { songProgress, useJobs } from "@/state/jobs";
 import { player } from "@/audio/player";
@@ -36,6 +36,7 @@ export function TimeField({ value, onCommit, label }: { value: number; onCommit:
       onBlur={() => {
         const v = text !== null ? parseTime(text) : null;
         if (v !== null && Math.abs(v - value) > 0.01) onCommit(v);
+        else if (v === null && text?.trim()) toast(`'${text.trim()}'은(는) 시각으로 읽을 수 없어서 바꾸지 않았어요. 1:12:05나 72:05처럼 적어 주세요(분과 초는 60보다 작게).`, { kind: "warn" });
         setText(null);
         setBad(false);
       }}

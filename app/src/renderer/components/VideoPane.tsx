@@ -7,7 +7,9 @@ import type { Project } from "@ipc/generated/Project";
 import type { VideoView } from "@ipc/generated/VideoView";
 import { player, usePlayer, VIDEO_START_LEAD } from "@/audio/player";
 import { call } from "@/lib/rpc";
+import { friendly } from "@/lib/errors";
 import { mediaUrl } from "@/lib/peaks";
+import { toast } from "@/state/app";
 import { covAt, prioritizeAt, requestsAt, vodGone, fetchHere, type Cov } from "@/lib/video";
 import { setPaused, useVideo } from "@/state/video";
 
@@ -55,6 +57,25 @@ export function VideoPane({ p, children }: { p: Project; children?: ReactNode })
   /** the view of the stretch right after the current one, loaded in a hidden element so the
    *  switch at a file boundary (adopted clip ↔ new segments, C2-1) is seamless */
   const [next, setNext] = useState<VideoView | null>(null);
+  /** the file the player could not show (E-19) */
+  const [broken, setBroken] = useState<{ file: string; t: number } | null>(null);
+  const [fixing, setFixing] = useState(false);
+  const refetch = async () => {
+    if (!broken) return;
+    setFixing(true);
+    try {
+      const plan = await call("video.refetch", { id: p.id, t: broken.t });
+      if (plan) toast("이 위치의 영상을 다시 받아요.", { kind: "info" });
+      setBroken(null);
+      setView(null);
+      setNext(null);
+    } catch (e) {
+      const f = friendly(e);
+      toast(`${f.title} ${f.hint ?? ""}`.trim(), { kind: "error" });
+    } finally {
+      setFixing(false);
+    }
+  };
   const [shown, setShown] = useState<Shown>({ kind: "opening" });
   // 2x and faster: the picture is stepped, not played; a 1440p60 decoder lags up to ~2 s (QA-19)
   const fast = usePlayer((s) => s.playing && Math.abs(s.rate) >= 1.5);
@@ -78,6 +99,7 @@ export function VideoPane({ p, children }: { p: Project; children?: ReactNode })
   useEffect(() => {
     setView(null);
     setNext(null);
+    setBroken(null);
     state.current.failed = null;
   }, [p.id]);
 
@@ -263,7 +285,7 @@ export function VideoPane({ p, children }: { p: Project; children?: ReactNode })
           <span className="vo-title">이 위치의 영상을 받지 못했어요</span>
           <span className="vo-sub">{FAIL_REASON[shown.code ?? ""] ?? "잠시 뒤 다시 시도해 주세요"}</span>
           {!gone && (
-            <button className="btn sm subtle" onClick={() => void call("video.retry", { id: p.id, ranges: shown.range ? [shown.range] : null }).catch(() => {})}>
+            <button className="btn sm subtle" onClick={() => void call("video.retry", { id: p.id, ranges: shown.range ? [shown.range] : null }).catch((e) => toast(friendly(e).title, { kind: "error" }))}>
               <RefreshCw size={13} /> 다시 시도
             </button>
           )}
@@ -278,6 +300,19 @@ export function VideoPane({ p, children }: { p: Project; children?: ReactNode })
         </div>
       );
     }
+  }
+
+  if (!cover && broken && broken.file === view?.file) {
+    cover = (
+      <div className="video-outside" role="status">
+        <AlertTriangle size={20} />
+        <span className="vo-title">받아 둔 영상을 재생하지 못했어요</span>
+        <span className="vo-sub">파일이 손상된 것 같아요. 소리는 그대로 들려요</span>
+        <button className="btn sm subtle" onClick={() => void refetch()} disabled={fixing}>
+          <RefreshCw size={13} /> {vs?.local ? "다시 만들기" : "이 부분 다시 받기"}
+        </button>
+      </div>
+    );
   }
 
   return (
@@ -298,6 +333,7 @@ export function VideoPane({ p, children }: { p: Project; children?: ReactNode })
               muted
               playsInline
               preload="auto"
+              onError={(e) => v === view && e.currentTarget.error && setBroken({ file: v.file, t: player.now() })}
               // the preloaded neighbour waits on its first frame
               onLoadedMetadata={(e) => {
                 // the preloaded neighbour waits on the frame it will be entered at (U-6)

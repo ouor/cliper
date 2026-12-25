@@ -155,7 +155,12 @@ export function CookiesDialog() {
           className="btn sm subtle"
           onClick={async () => {
             const p = await window.cliper.pickFile({ title: "쿠키 파일", filters: [{ name: "쿠키", extensions: ["txt", "json"] }] });
-            if (p) setText(await window.cliper.readTextFile(p));
+            if (!p) return;
+            try {
+              setText(await window.cliper.readTextFile(p));
+            } catch {
+              toast("이 파일을 읽지 못했어요. 쿠키 파일은 1MB보다 작아야 해요.", { kind: "error" });
+            }
           }}
         >
           <FileUp size={13} /> 파일에서 불러오기…

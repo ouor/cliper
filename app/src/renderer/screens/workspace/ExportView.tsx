@@ -1,5 +1,6 @@
 // S5 내보내기.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { openPath, showItem } from "@/lib/files";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCircle2, ClipboardCopy, FileAudio, FileSpreadsheet, FolderOpen, Headphones, Info, Play, Rocket, Scissors, Upload, Wand2 } from "lucide-react";
 import type { Project } from "@ipc/generated/Project";
 import type { ExportOptions } from "@ipc/generated/ExportOptions";
@@ -37,10 +38,22 @@ const db = (v: number | null) => (typeof v === "number" ? v.toFixed(1) : "–");
 
 const TOKENS = ["{date}", "{yymmdd}", "{platform}", "{vod_id}", "{channel}", "{vod_title}", "{idx}", "{title}", "{artist}", "{start}"];
 
+/** as the engine does: empty when the platform gave none */
+function broadcastDate(p: Project): string {
+  return /^\d{4}-\d\d-\d\d/.exec(p.source?.catalog.published_at ?? "")?.[0] ?? "";
+}
+
+/** what a finished export wants the user to know (ExportResult.warnings) */
+const WARNING_KO: Record<string, string> = {
+  loudness_failed: "소리 크기를 재지 못해서 원래 크기로 내보냈어요.",
+  copy_reencoded: "영상을 그대로 자를 수 없어서 다시 인코딩했어요.",
+  align_uncertain: "영상과 소리의 시간 맞춤이 불확실해요. 시작과 끝을 한 번 확인해 주세요.",
+};
+
 function previewName(p: Project, tpl: string, songId: string | undefined): string {
   const s = p.songs.find((x) => x.id === songId);
   const src = p.source;
-  const date = (src?.catalog.published_at ?? p.created_at).slice(0, 10);
+  const date = broadcastDate(p);
   const n = s ? songNumbers(p).get(s.id) ?? 0 : 1;
   const st = s ? Math.floor(s.start) : 0;
   const vars: Record<string, string> = {
@@ -70,10 +83,11 @@ async function fitToVideo(p: Project, s: Song, vs: VideoState | undefined) {
   }
   const a = have[0][0];
   const b = have[have.length - 1][1];
-  await editSong(p.id, s.id, "받은 범위에 맞추기", (x) => {
+  const saved = await editSong(p.id, s.id, "받은 범위에 맞추기", (x) => {
     x.start = a;
     x.end = b;
   });
+  if (!saved) return;
   toast(
     have.length > 1
       ? "곡 경계를 받은 범위 끝으로 옮겼어요. 곡 중간에도 영상이 없는 곳이 있어 그대로는 내보낼 수 없어요."
@@ -131,7 +145,7 @@ export function ExportView({ p }: { p: Project }) {
       toast(`${r.exports.length || r.stems.length}곡 내보내기를 마쳤어요${nFail ? ` · ${nFail}곡은 내보내지 못했어요` : ""}. 원본은 그대로예요.`, {
         kind: nFail ? "warn" : "ok",
         ttl: nFail ? 9000 : undefined,
-        action: first ? { label: "폴더 열기", run: () => void window.cliper.showItem(first) } : undefined,
+        action: first ? { label: "폴더 열기", run: () => void showItem(first) } : undefined,
       });
       requestAnimationFrame(() => resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
     }
@@ -267,7 +281,7 @@ export function ExportView({ p }: { p: Project }) {
     if (!path) return;
     try {
       await call("project.export_metadata", { id: p.id, format, path });
-      toast("곡 목록을 저장했어요.", { kind: "ok", action: { label: "폴더 열기", run: () => void window.cliper.showItem(path) } });
+      toast("곡 목록을 저장했어요.", { kind: "ok", action: { label: "폴더 열기", run: () => void showItem(path) } });
     } catch (e) {
       toast(friendly(e).title, { kind: "error" });
     }
@@ -455,6 +469,7 @@ export function ExportView({ p }: { p: Project }) {
           <div className="hint">
             예: {previewName(p, tpl, selected[0]?.id)}.{preset === "audio" ? format : "mp4"} · 같은 이름이 있으면 _v2로 따로 저장해요
           </div>
+          {!broadcastDate(p) && /\{(date|yymmdd)\}/.test(tpl) && <div className="hint">이 작업은 방송일을 알 수 없어서 파일 이름에서 날짜가 빠져요.</div>}
           <div className="row">
             <span className="label ex-lab">소리 크기</span>
             <div className="seg">
@@ -482,7 +497,7 @@ export function ExportView({ p }: { p: Project }) {
             <div key={f.song_id} className="check-line err">
               <AlertTriangle size={14} />
               <span className="grow">
-                {String(nums.get(f.song_id) ?? "").padStart(2, "0")} {songTitle(p.songs.find((x) => x.id === f.song_id) ?? ({ title: "" } as Song))}: 내보내지 못했어요 · {(f.error.data as { vod_gone?: boolean } | undefined)?.vod_gone ? "다시보기가 사라져 모자란 영상을 받을 수 없어요." : friendly(f.error).title}
+                {String(nums.get(f.song_id) ?? "").padStart(2, "0")} {songTitle(p.songs.find((x) => x.id === f.song_id) ?? ({ title: "" } as Song))}: {results?.stems.some((x) => x.song_id === f.song_id) ? "편집기용 파일은 만들었지만 완성 영상은 만들지 못했어요" : "내보내지 못했어요"} · {(f.error.data as { vod_gone?: boolean } | undefined)?.vod_gone ? "다시보기가 사라져 모자란 영상을 받을 수 없어요." : friendly(f.error).title}
               </span>
             </div>
           ))}
@@ -576,7 +591,7 @@ export function ExportView({ p }: { p: Project }) {
             <div className="result-row">
               <Scissors size={14} />
               <span className="grow">편집기용 파일 {results.stems.length}곡</span>
-              <button className="btn xs subtle" onClick={() => void window.cliper.openPath(results.stems[0].stems.dir)}>
+              <button className="btn xs subtle" onClick={() => void openPath(results.stems[0].stems.dir)}>
                 <FolderOpen size={12} /> 폴더
               </button>
             </div>
@@ -586,8 +601,10 @@ export function ExportView({ p }: { p: Project }) {
             const r = results?.exports.find((x) => x.song_id === s.id)?.result;
             const path = r?.path ?? s.export!.path;
             const name = path.split(/[\\/]/).pop();
+            const notes = (r?.warnings ?? []).map((w) => WARNING_KO[w]).filter(Boolean);
             return (
-              <div key={s.id} className="result-row">
+              <Fragment key={s.id}>
+              <div className="result-row">
                 {r ? <CheckCircle2 size={14} color="var(--success)" /> : <Check size={14} className="faint" />}
                 <span className="grow ellipsis mono" title={path}>
                   {name}
@@ -597,16 +614,22 @@ export function ExportView({ p }: { p: Project }) {
                     {db(r.loudness.integrated)} LUFS
                   </span>
                 )}
-                <button className="btn xs subtle" onClick={() => void window.cliper.openPath(path)}>
+                <button className="btn xs subtle" onClick={() => void openPath(path)}>
                   <Play size={11} /> 재생
                 </button>
-                <button className="btn xs subtle" onClick={() => void window.cliper.showItem(path)}>
+                <button className="btn xs subtle" onClick={() => void showItem(path)}>
                   <FolderOpen size={11} /> 폴더
                 </button>
                 <button className="btn xs subtle" onClick={() => void copy(renderDescription(settings.descTemplate, p, s), "설명란")}>
                   <ClipboardCopy size={11} /> 설명란 복사
                 </button>
               </div>
+              {notes.map((t) => (
+                <div key={t} className="hint">
+                  {t}
+                </div>
+              ))}
+              </Fragment>
             );
           })}
           <div className="row wrap" style={{ marginTop: 8 }}>
@@ -619,7 +642,7 @@ export function ExportView({ p }: { p: Project }) {
             <button className="btn sm subtle" onClick={() => void copy(allDescriptions(), "모든 설명란")} disabled={!songs.length}>
               <ClipboardCopy size={13} /> 모든 설명란 복사
             </button>
-            <button className="btn sm subtle" onClick={() => void window.cliper.openPath(outDir)}>
+            <button className="btn sm subtle" onClick={() => void openPath(outDir)}>
               <FolderOpen size={13} /> 출력 폴더 열기
             </button>
             <button className="btn sm ghost" onClick={() => void saveMeta("csv")}>

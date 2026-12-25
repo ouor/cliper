@@ -42,6 +42,8 @@ export interface FolderCheck {
   ok: boolean;
   free: number;
   total: number;
+  /** it holds Cliper projects already */
+  hasProjects?: boolean;
   reason?: string;
 }
 
@@ -65,8 +67,9 @@ export interface CliperBridge {
   readTextFile(path: string): Promise<string>;
   pathForFile(file: File): string;
 
-  openPath(path: string): Promise<void>;
-  showItem(path: string): Promise<void>;
+  /** false = not there (any more), or not one the app may open */
+  openPath(path: string): Promise<boolean>;
+  showItem(path: string): Promise<boolean>;
   openExternal(url: string): Promise<void>;
 
   drives(): Promise<DriveInfo[]>;

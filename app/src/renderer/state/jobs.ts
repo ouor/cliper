@@ -76,6 +76,14 @@ export function noteKo(note?: Note | null): string | undefined {
       return "그래픽카드 메모리가 부족해 CPU로 나눠요 (느려요)";
     case "silent_segments":
       return `받지 못한 구간 ${args.count ?? "일부"}개는 무음으로 채웠어요`;
+    case "offline_wait":
+      return "인터넷 연결을 기다리는 중이에요. 연결되면 이어서 받아요";
+    case "nan_frames":
+      return "일부 구간은 노래인지 판단하지 못했어요. 빠진 곡이 없는지 확인해 주세요";
+    case "talk_failed":
+      return "멘트를 찾지 못했어요. 나눈 소리는 저장했고, 다음에 나눌 때 다시 찾아요";
+    case "gpu_failed":
+      return "그래픽카드 처리에 계속 실패해 CPU로 나눠요 (느려요)";
     default:
       return undefined;
   }

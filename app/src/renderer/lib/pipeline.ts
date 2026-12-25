@@ -71,9 +71,16 @@ export function wireAnalysis() {
   });
 }
 
-/** Start a job nobody waits for; a refusal is shown. */
-function launch(...a: Parameters<typeof startJob>) {
-  startJob(...a).catch((e) => toast(friendly(e).title, { kind: "error" }));
+/** Start a job; a refusal is shown (false). */
+export function launch(...a: Parameters<typeof startJob>): Promise<boolean> {
+  return startJob(...a).then(
+    () => true,
+    (e) => {
+      const f = friendly(e);
+      toast(`${f.title} ${f.hint ?? ""}`.trim(), { kind: "error" });
+      return false;
+    },
+  );
 }
 
 /**
@@ -87,8 +94,7 @@ export async function fetchSongs(id: string, songIds: string[], _label?: string)
   if (!plan) return;
   if (plan.request_id === null) {
     // all the video is already there (someone else's fetch, or stems were cleaned): separate now (U-16)
-    launch("stems.ensure", { id, song_ids: songIds }, { label: "목소리 나누기" });
-    toast("영상은 이미 있어요. 목소리와 반주를 나눠요.", { kind: "info", ttl: 3000 });
+    if (await launch("stems.ensure", { id, song_ids: songIds }, { label: "목소리 나누기" })) toast("영상은 이미 있어요. 목소리와 반주를 나눠요.", { kind: "info", ttl: 3000 });
   } else toast(`영상 ${fmtDurationKo(plan.missing_sec)} 분량을 받고 나눠요 · 약 ${fmtBytes(plan.estimated_bytes)}`, { kind: "info", ttl: 3000 });
 }
 
@@ -105,11 +111,12 @@ export async function processAll(id: string, opts: { exportToo: boolean }) {
   }
   const plan = await fetchVideo(id, { song_ids: ids, priority: "batch", reason: "batch", process: true, quiet: true });
   if (!plan) return;
-  if (plan.request_id === null) launch("stems.ensure", { id, song_ids: ids }, { label: "목소리 나누기" });
-  if (opts.exportToo) {
+  if (plan.request_id === null && !(await launch("stems.ensure", { id, song_ids: ids }, { label: "목소리 나누기" }))) return;
+  let exporting = opts.exportToo;
+  if (exporting) {
     const opt: Partial<ExportOptions> = { song_ids: ids, format: "mp4", include_unconfirmed: false, fetch: true };
-    launch("export.run", { id, ...opt }, { label: `밤새 처리 · 내보내기 ${ids.length}곡` });
+    exporting = await launch("export.run", { id, ...opt }, { label: `밤새 처리 · 내보내기 ${ids.length}곡` });
   }
-  toast(`밤새 처리: 영상 ${ids.length}곡을 받고 나눠요${opts.exportToo ? " · 받는 대로 내보내요" : ""}.`, { kind: "info" });
+  toast(`밤새 처리: 영상 ${ids.length}곡을 받고 나눠요${exporting ? " · 받는 대로 내보내요" : ""}.`, { kind: "info" });
   useApp.setState({ jobsOpen: true });
 }

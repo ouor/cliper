@@ -4,7 +4,7 @@ import { AlertTriangle, ArrowRight, Check, Cpu, FolderOpen, Gauge, Mic2, ShieldC
 import { updateSettings, useApp } from "@/state/app";
 import { call } from "@/lib/rpc";
 import { fmtBytes } from "@/lib/format";
-import type { DriveInfo } from "../../shared/bridge";
+import type { DriveInfo, FolderCheck } from "../../shared/bridge";
 import { CudaAddonCard } from "@/components/CudaAddonCard";
 import { maybeAutoInstall } from "@/state/addon";
 
@@ -15,7 +15,7 @@ export function FirstRun() {
   const [step, setStep] = useState(0);
   const [folder, setFolder] = useState(settings.projectsRoot ?? "");
   const [drives, setDrives] = useState<DriveInfo[]>([]);
-  const [check, setCheck] = useState<{ ok: boolean; free: number; reason?: string } | null>(null);
+  const [check, setCheck] = useState<FolderCheck | null>(null);
   const [probing, setProbing] = useState(false);
   const [probed, setProbed] = useState(false);
 
@@ -108,7 +108,8 @@ export function FirstRun() {
                 className="btn subtle"
                 onClick={async () => {
                   const p = await window.cliper.pickFolder(folder || undefined);
-                  if (p) setFolder(p.endsWith("Cliper") ? p : `${p.replace(/[\\/]$/, "")}\\Cliper`);
+                  // a folder that holds projects already is used as it is (JA-28)
+                  if (p) setFolder(p.endsWith("Cliper") || (await window.cliper.checkFolder(p)).hasProjects ? p : `${p.replace(/[\\/]$/, "")}\\Cliper`);
                 }}
               >
                 <FolderOpen size={14} /> 바꾸기
@@ -119,6 +120,7 @@ export function FirstRun() {
                 {drive ? `${drive.path.slice(0, 1)}드라이브 여유 공간 ${fmtBytes(check.free)}` : `여유 공간 ${fmtBytes(check.free)}`} · 4시간 방송 하나에 보통 1~3GB 정도 써요(곡 수에 따라 달라요).
               </div>
             )}
+            {check?.hasProjects && <div className="hint">이 폴더에 있는 작업을 그대로 이어서 써요.</div>}
             {check && !check.ok && <div className="hint" style={{ color: "var(--danger)" }}>이 폴더에는 저장할 수 없어요. 다른 폴더를 골라 주세요.</div>}
             {cLow && better && !better.path.toUpperCase().startsWith("C") && (
               <div className="banner warn">

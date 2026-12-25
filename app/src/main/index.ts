@@ -1,5 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, protocol, shell, session, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
-import { existsSync, mkdirSync, promises as fsp, readFileSync, renameSync, writeFileSync, accessSync, constants as fsConst, statfsSync, statSync, mkdtempSync, rmdirSync } from "node:fs";
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, protocol, screen, shell, session, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
+import { existsSync, mkdirSync, promises as fsp, readFileSync, renameSync, writeFileSync, constants as fsConst, statSync } from "node:fs";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Engine } from "./engine";
@@ -68,12 +68,29 @@ const SETTINGS_FILE = join(userData, "settings.json");
 const STATE_FILE = join(userData, "state.json");
 const LOG_DIR = join(userData, "logs");
 
-function readJson<T>(file: string, fallback: T): T {
+/** damaged files moved out of the way at this start (the renderer says so, JA-29) */
+const setAside: string[] = [];
+function readJson<T extends object>(file: string, fallback: T): T {
+  let text: string;
   try {
-    return JSON.parse(readFileSync(file, "utf8")) as T;
+    text = readFileSync(file, "utf8");
   } catch {
-    return fallback;
+    return fallback; // none yet
   }
+  try {
+    const v = JSON.parse(text) as T;
+    if (v && typeof v === "object" && !Array.isArray(v)) return v;
+  } catch {
+    /* damaged */
+  }
+  const kept = `${file}.damaged-${Date.now()}`;
+  try {
+    renameSync(file, kept);
+    setAside.push(kept);
+  } catch {
+    /* ignore */
+  }
+  return fallback;
 }
 /** temp file + rename: a crash mid-write never leaves a truncated settings file */
 function writeAtomic(file: string, text: string) {
@@ -82,6 +99,8 @@ function writeAtomic(file: string, text: string) {
   renameSync(tmp, file);
 }
 const stored = readJson<Partial<AppSettings> & { defaultsRev?: number }>(SETTINGS_FILE, {});
+// one bad value falls back to its default, the rest stays (E-14)
+for (const k of Object.keys(stored)) if (k in DEFAULT_SETTINGS && !validSetting(k, (stored as Record<string, unknown>)[k])) delete (stored as Record<string, unknown>)[k];
 // defaults changed after a settings file was written: 1 = video 1080p (was 최고 화질)
 if ((stored.defaultsRev ?? 0) < 1 && stored.videoHeight == null) delete stored.videoHeight;
 let settings: AppSettings = { ...DEFAULT_SETTINGS, ...stored };
@@ -91,6 +110,7 @@ if (env("CLIPER_PROJECTS")) {
   settings.firstRunDone = settings.firstRunDone || env("CLIPER_SKIP_FIRST_RUN") === "1";
 }
 let state: Record<string, unknown> = readJson(STATE_FILE, {});
+state["__main.setAside"] = setAside;
 let stateTimer: NodeJS.Timeout | null = null;
 function saveSettings() {
   writeAtomic(SETTINGS_FILE, JSON.stringify(settings, null, 2));
@@ -141,6 +161,7 @@ const projectDirs = new Map<string, string>();
 const previousRoots = new Set<string>();
 /** state keys only main writes (security decisions read them); state:set refuses them (U-1) */
 const MAIN_ONLY_STATE = "__main.";
+const WINDOW_STATE = MAIN_ONLY_STATE + "window";
 const PENDING_ROOTS = MAIN_ONLY_STATE + "pendingAddRoots";
 function pendingRoots(): string[] {
   const v = state[PENDING_ROOTS];
@@ -153,6 +174,8 @@ function setPendingRoots(list: string[]) {
 }
 /** other locations the engine lists (projects.locations): the renderer may open them in Explorer */
 const locationDirs = new Set<string>();
+/** project folders that don't open (project.problems): only opened in Explorer */
+const brokenDirs = new Set<string>();
 let dirsLoading: Promise<void> | null = null;
 function noteSummaries(list: unknown) {
   if (!Array.isArray(list)) return;
@@ -199,9 +222,11 @@ engine.on("result", (_method: string, result: unknown) => {
 });
 
 function createWindow() {
+  // where the window was, if a screen still shows it (E-20)
+  const was = state[WINDOW_STATE] as { x: number; y: number; width: number; height: number; max?: boolean } | undefined;
+  const seen = !!was && [was.x, was.y, was.width, was.height].every(Number.isFinite) && screen.getAllDisplays().some(({ workArea: a }) => was.x < a.x + a.width - 100 && was.x + was.width > a.x + 100 && was.y >= a.y - 20 && was.y < a.y + a.height - 100);
   win = new BrowserWindow({
-    width: 1600,
-    height: 960,
+    ...(seen ? { x: was.x, y: was.y, width: was.width, height: was.height } : { width: 1600, height: 960 }),
     minWidth: 1280,
     minHeight: 720,
     backgroundColor: settings.theme === "light" ? "#f5f6f8" : "#0e1014",
@@ -219,7 +244,17 @@ function createWindow() {
     },
   });
   win.setMenuBarVisibility(false);
+  if (seen && was.max) win.maximize();
   win.once("ready-to-show", () => win?.show());
+  const keep = () => {
+    if (!win || win.isDestroyed() || win.isMinimized()) return;
+    state[WINDOW_STATE] = { ...win.getNormalBounds(), max: win.isMaximized() };
+    saveStateSoon();
+  };
+  win.on("resized", keep);
+  win.on("moved", keep);
+  win.on("maximize", keep);
+  win.on("unmaximize", keep);
   win.on("closed", () => {
     win = null;
   });
@@ -250,25 +285,27 @@ function createWindow() {
 }
 
 /** Writable + free space, without creating anything: tests the nearest existing ancestor. */
-function folderCheck(path: string): FolderCheck {
+async function folderCheck(path: string): Promise<FolderCheck> {
   try {
     if (typeof path !== "string" || !/^([a-zA-Z]:[\\/]|\\\\)/.test(path)) throw new Error("not an absolute path");
+    const there = (p: string) => fsp.access(p).then(() => true, () => false);
     let dir = resolve(path);
-    while (!existsSync(dir)) {
+    while (!(await there(dir))) {
       const up = dirname(dir);
       if (up === dir) throw new Error("no existing parent");
       dir = up;
     }
-    accessSync(dir, fsConst.W_OK);
+    await fsp.access(dir, fsConst.W_OK);
     // W_OK only sees the read-only flag on Windows: permissions show by trying
-    rmdirSync(mkdtempSync(join(dir, ".cliper-check-")));
-    const st = statfsSync(dir);
-    return { ok: true, free: st.bavail * st.bsize, total: st.blocks * st.bsize };
+    await fsp.rmdir(await fsp.mkdtemp(join(dir, ".cliper-check-")));
+    const st = await fsp.statfs(dir);
+    let hasProjects = false;
+    if (dir === resolve(path)) for (const e of await fsp.readdir(dir, { withFileTypes: true })) if (e.isDirectory() && (await there(join(dir, e.name, "project.json")))) { hasProjects = true; break; }
+    return { ok: true, free: st.bavail * st.bsize, total: st.blocks * st.bsize, hasProjects };
   } catch (e) {
     return { ok: false, free: 0, total: 0, reason: (e as Error).message };
   }
 }
-
 
 // ── IPC: only from our own page, only what the UI needs ──
 
@@ -290,12 +327,12 @@ function on(channel: string, fn: (e: IpcMainEvent, ...args: any[]) => void) {
 const ENGINE_METHODS = new Set([
   "system.info", "system.probe_gpu", "system.set_cookies", "system.cookies_status", "system.check_cookies", "system.set_keep_awake",
   "project.list", "project.create", "project.get", "project.delete", "project.update_settings", "project.export_metadata", "project.set_pinned",
-  "project.open", "projects.add_root", "projects.remove_location", "projects.locations",
+  "project.open", "project.problems", "projects.add_root", "projects.remove_location", "projects.locations",
   "songs.set", "song.update", "song.add", "song.remove", "mute.upsert", "mute.remove", "songs.match_setlist",
   "audio.window", "detect.default_params", "detect.rerun",
   "audio.fetch", "detect.run", "export.run", "stems.ensure",
   // protocol 3: video by VOD range, storage, replay check
-  "video.status", "video.fetch", "video.estimate", "video.cancel", "video.prioritize", "video.retry", "video.pause", "video.view",
+  "video.status", "video.fetch", "video.estimate", "video.cancel", "video.prioritize", "video.retry", "video.refetch", "video.pause", "video.view",
   "storage.usage", "media.drop", "vod.check", "system.net_stats",
   "job.list", "job.cancel", "queue.add", "queue.list", "queue.cancel", "queue.clear",
   // CUDA runtime add-on (engine downloads from its own fixed URL and verifies SHA-256)
@@ -353,31 +390,34 @@ function openable(path: unknown): path is string {
   }
   if (!dir && !OPENABLE_EXT.has(extname(p).toLowerCase())) return false;
   if (savedPaths.has(p)) return true;
+  if (dir && brokenDirs.has(p)) return true;
   if (dir && [...locationDirs].some((r) => r === p)) return true;
   const roots = [settings.projectsRoot, LOG_DIR, ADDONS_DIR, ...knownOutputDirs, ...projectDirs.values()].filter((r): r is string => !!r).map((r) => resolve(r));
   return roots.some((r) => p === r || isInside(r, p));
 }
 
-/** settings:set accepts known keys with the default value's type only. */
+/** Known keys with a value of the right kind only (settings:set, and each stored one at start). */
+function validSetting(k: string, v: unknown): boolean {
+  const oneOf: Record<string, unknown[]> = {
+    theme: ["dark", "light", "system"],
+    closeBehavior: ["ask", "minimize", "stop"],
+    exportPreset: ["accurate", "fast", "archive", "audio", "editor"],
+    audioFormat: ["wav", "flac", "mp3"],
+    device: ["auto", "cpu"],
+  };
+  if (!(k in DEFAULT_SETTINGS)) return false;
+  if (k in oneOf) return oneOf[k].includes(v);
+  const def = (DEFAULT_SETTINGS as unknown as Record<string, unknown>)[k];
+  if (k === "projectsRoot") return v === null || (typeof v === "string" && /^([a-zA-Z]:[\\/]|\\\\)/.test(v) && !/^[a-zA-Z]:[\\/](windows|program files)/i.test(v));
+  if (k === "videoHeight" || k === "loudness" || k === "muteGainDb" || k === "exportHeight" || k === "exportVideoK") return v === null || Number.isFinite(v);
+  if (k === "keymap") return !!v && typeof v === "object" && Object.values(v).every((x) => typeof x === "string");
+  if (k === "showLanes") return !!v && typeof v === "object" && ["music", "speech", "sing"].every((x) => typeof (v as Record<string, unknown>)[x] === "boolean");
+  if (typeof def === "number") return Number.isFinite(v) && (v as number) >= 0;
+  return typeof v === typeof def;
+}
 function validSettingsPatch(patch: unknown): Partial<AppSettings> | null {
   if (!patch || typeof patch !== "object") return null;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(patch as Record<string, unknown>)) {
-    if (!(k in DEFAULT_SETTINGS)) return null;
-    const def = (DEFAULT_SETTINGS as unknown as Record<string, unknown>)[k];
-    if (k === "projectsRoot") {
-      if (v !== null && (typeof v !== "string" || !/^([a-zA-Z]:[\\/]|\\\\)/.test(v))) return null;
-      if (typeof v === "string" && /^[a-zA-Z]:[\\/](windows|program files)/i.test(v)) return null;
-    } else if (k === "videoHeight" || k === "loudness" || k === "muteGainDb" || k === "exportHeight" || k === "exportVideoK") {
-      if (v !== null && typeof v !== "number") return null;
-    } else if (k === "keymap") {
-      if (!v || typeof v !== "object" || Object.values(v).some((x) => typeof x !== "string")) return null;
-    } else if (k === "showLanes") {
-      if (!v || typeof v !== "object") return null;
-    } else if (def !== null && typeof v !== typeof def) return null;
-    out[k] = v;
-  }
-  return out as Partial<AppSettings>;
+  return Object.entries(patch).every(([k, v]) => validSetting(k, v)) ? { ...(patch as Partial<AppSettings>) } : null;
 }
 
 const notifications = new Set<Notification>(); // keep a reference so click handlers survive GC
@@ -390,6 +430,12 @@ function registerIpc() {
     if (bad) return { ok: false, error: { code: 0, message: bad, engineCode: "INVALID_PARAMS" } };
     const res = engine.call(method, prm);
     if (method === "project.list") void res.then((r) => r.ok && noteSummaries(r.result));
+    if (method === "project.problems")
+      void res.then((r) => {
+        if (!r.ok) return;
+        brokenDirs.clear();
+        for (const b of (r.result as { broken?: { dir?: unknown }[] }).broken ?? []) if (typeof b.dir === "string") brokenDirs.add(resolve(b.dir));
+      });
     if (method === "projects.locations")
       void res.then((r) => {
         const l = r.ok ? (r.result as { roots?: unknown; projects?: unknown }) : null;
@@ -474,27 +520,26 @@ function registerIpc() {
   });
 
   handle("shell:open", async (_e, path: unknown) => {
-    if (openable(path) && existsSync(path)) await shell.openPath(path);
+    return openable(path) && (await shell.openPath(path)) === "";
   });
   handle("shell:show", (_e, path: unknown) => {
-    if (openable(path) && existsSync(path)) shell.showItemInFolder(path);
+    if (!openable(path)) return false;
+    shell.showItemInFolder(path);
+    return true;
   });
   handle("shell:external", async (_e, url: unknown) => {
     if (typeof url === "string" && /^https:\/\//.test(url)) await shell.openExternal(url);
   });
 
-  handle("fs:drives", (): DriveInfo[] => {
-    const out: DriveInfo[] = [];
-    for (let c = 67; c <= 90; c++) {
-      const p = String.fromCharCode(c) + ":\\";
-      try {
-        const st = statfsSync(p);
-        out.push({ path: p, free: st.bavail * st.bsize, total: st.blocks * st.bsize });
-      } catch {
-        /* no such drive */
-      }
-    }
-    return out;
+  // a sleeping or disconnected network drive answers late: not on the main thread, and not waited for
+  handle("fs:drives", async (): Promise<DriveInfo[]> => {
+    const ask = (p: string) =>
+      Promise.race([
+        fsp.statfs(p).then((st) => ({ path: p, free: st.bavail * st.bsize, total: st.blocks * st.bsize }), () => null),
+        new Promise<null>((r) => setTimeout(() => r(null), 3000)),
+      ]);
+    const all = await Promise.all(Array.from({ length: 24 }, (_, i) => ask(String.fromCharCode(67 + i) + ":\\")));
+    return all.filter((d): d is DriveInfo => !!d);
   });
   handle("fs:check", (_e, path: string) => folderCheck(path));
   handle("app:logDir", () => LOG_DIR);

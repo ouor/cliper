@@ -64,6 +64,8 @@ class Player {
   private ctx: AudioContext | null = null;
   private node: AudioWorkletNode | null = null;
   private ready: Promise<void> | null = null;
+  /** the source asked for last, for when no device could be opened then */
+  private wanted: (() => Promise<void>) | null = null;
   // reported position + the context time it was sampled at
   private repPos = 0;
   private repCtx = 0;
@@ -118,6 +120,7 @@ class Player {
     this.ready = (async () => {
       const ctx = new AudioContext({ sampleRate: SR, latencyHint: "interactive" });
       await ctx.audioWorklet.addModule(workletUrl);
+      usePlayer.setState({ streamError: undefined });
       const node = new AudioWorkletNode(ctx, "cliper-player", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
       node.connect(ctx.destination);
       node.port.onmessage = (ev) => this.onWorklet(ev.data);
@@ -129,6 +132,10 @@ class Player {
       this.post({ type: "loop", loop: st.loopOn && st.loop ? st.loop : null });
       this.tick();
     })();
+    this.ready.catch(() => {
+      this.ready = null; // no output device now: the next use tries again (E-20)
+      usePlayer.setState({ streamError: "소리 출력 장치를 열지 못했어요. 장치를 확인하고 다시 재생해 주세요" });
+    });
     return this.ready;
   }
 
@@ -212,6 +219,7 @@ class Player {
 
   /** `rev` names the audio itself: another track or a new download starts a new stream. */
   async useStream(projectId: string, duration: number, rev = "") {
+    this.wanted = () => this.useStream(projectId, duration, rev);
     await this.init();
     if (this.streamProject === projectId && this.streamRev === rev && usePlayer.getState().source === "stream") return;
     this.fallbackProject = null;
@@ -297,6 +305,7 @@ class Player {
    * (original only — not separated there yet, 14.8) fetched like the review stream.
    */
   async useStems(projectId: string, dir: string, origin: number, clipFrames: number, start: number, end: number, bust = "", fallbackDuration = 0) {
+    this.wanted = () => this.useStems(projectId, dir, origin, clipFrames, start, end, bust, fallbackDuration);
     await this.init();
     this.fallbackProject = fallbackDuration > 0 ? projectId : null;
     this.fallbackDuration = fallbackDuration;
@@ -409,6 +418,11 @@ class Player {
           update();
         }
       }
+      // a file shorter than the project says: silence, or playback would wait forever (E-20)
+      if (!ac.signal.aborted && gen === this.stemsGen && samplesDone < frames * 2) {
+        const rest = new Int16Array(frames * 2 - samplesDone);
+        this.post({ type: "stems:data", gen, which, offset: samplesDone, data: rest }, [rest.buffer]);
+      }
     };
     try {
       await Promise.all([load(0), load(1)]);
@@ -422,6 +436,7 @@ class Player {
   }
 
   async clearSource() {
+    this.wanted = null;
     await this.init();
     this.fallbackProject = null;
     this.stopStems();
@@ -435,6 +450,7 @@ class Player {
 
   async play(from?: number, opts: { rate?: number; stopAt?: number } = {}) {
     await this.init();
+    if (usePlayer.getState().source === "none") await this.wanted?.();
     if (this.ctx!.state !== "running") await this.ctx!.resume();
     const pos = from ?? this.now();
     const rate = opts.rate ?? 1;

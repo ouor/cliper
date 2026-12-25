@@ -1,4 +1,5 @@
 // S1 홈 + S2 방송 확인 카드.
+import { openPath } from "@/lib/files";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowRight, Info, Clipboard, Film, FolderOpen, HardDrive, History, Layers, ListPlus, Mic2, MoreHorizontal, Pin, PinOff, Play, Search, Settings2, Trash2, Users, X } from "lucide-react";
 import type { StorageUsage } from "@ipc/generated/StorageUsage";
@@ -11,7 +12,7 @@ import type { Note } from "@ipc/generated/Note";
 import { ask, go, openSettings, toast, useApp } from "@/state/app";
 import { forgetProject, putProject, refreshList, replaceProject, useProjects } from "@/state/projects";
 import { hideInterrupted, KIND_LABEL, resumeInterrupted, useJobs } from "@/state/jobs";
-import { call } from "@/lib/rpc";
+import { call, EngineError } from "@/lib/rpc";
 import { friendly, type FriendlyError } from "@/lib/errors";
 import { fmtBytes, fmtDate, fmtDurationKo, fmtRelative, fmtTime } from "@/lib/format";
 import { platformLabel, projectTitle } from "@/lib/song";
@@ -282,7 +283,7 @@ function ProjectRow({ s, usage, onChanged }: { s: ProjectSummary; usage?: Storag
               <button
                 onClick={() => {
                   setMenu(false);
-                  void window.cliper.openPath(s.dir!);
+                  void openPath(s.dir!);
                 }}
               >
                 <FolderOpen size={14} /> 작업 폴더 열기
@@ -309,6 +310,7 @@ export function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engineUp, summaries.length]);
   const listLoaded = useProjects((s) => s.listLoaded);
+  const problems = useProjects((s) => s.problems);
   const engineReady = useApp((s) => s.engine.state === "ready");
   const queue = useJobs((s) => s.queue);
   const settings = useApp((s) => s.settings);
@@ -329,7 +331,7 @@ export function Home() {
   }, []);
 
   const resolving = useRef(false);
-  const resolve = async (input: string) => {
+  const resolve = async (input: string, force = false) => {
     setError(null);
     setResolved(null);
     setMulti(null);
@@ -337,18 +339,32 @@ export function Home() {
     if (!input.trim() || resolving.current) return;
     resolving.current = true;
     setLoading(true);
+    let again = false;
     const before = new Set(useProjects.getState().summaries.map((s) => s.id));
     try {
-      const project = await call("project.create", { input: input.trim() });
+      const project = await call("project.create", { input: input.trim(), force });
       replaceProject(project);
       setResolved({ project, existed: before.has(project.id) });
       void refreshList();
     } catch (e) {
-      setError(friendly(e));
+      if (e instanceof EngineError && e.engineCode === "LOCATION_OFFLINE") {
+        const r = await ask({
+          title: "이 방송의 작업이 연결되지 않은 위치에 있어요",
+          body: [`${typeof e.data?.dir === "string" ? e.data.dir : "다른 드라이브"}`, "그 드라이브를 연결하면 하던 작업을 이어서 할 수 있어요. 새로 만들면 고른 곡과 멘트는 처음부터 다시 해야 해요."],
+          icon: "question",
+          buttons: [
+            { id: "cancel", label: "취소", kind: "primary" },
+            { id: "new", label: "새로 만들기", kind: "ghost" },
+          ],
+        });
+        again = r === "new";
+      }
+      if (!again) setError(friendly(e));
     } finally {
       resolving.current = false;
       setLoading(false);
     }
+    if (again) await resolve(input, true);
   };
 
   const handleText = (t: string) => {
@@ -439,6 +455,8 @@ export function Home() {
         setDrag(false);
         const f = e.dataTransfer.files[0];
         if (!f) return;
+        const more = e.dataTransfer.files.length - 1;
+        if (more > 0) toast(`녹화 파일은 한 번에 하나씩 열어요. '${f.name}'만 열고 나머지 ${more}개는 넣지 않았어요.`, { kind: "warn", ttl: 8000 });
         const path = window.cliper.pathForFile(f);
         if (path) {
           setText(path);
@@ -613,6 +631,27 @@ export function Home() {
                 <button className="btn sm primary" onClick={() => void resume()}>
                   이어서 하기
                 </button>
+              </div>
+            </div>
+          )}
+
+          {problems && problems.broken.length + problems.offline.length > 0 && (
+            <div className="banner warn">
+              <AlertTriangle size={15} />
+              <div className="grow col">
+                {problems.broken.map((b) => (
+                  <div key={b.dir} className="row">
+                    <span className="grow">
+                      '{b.name}' 작업을 열 수 없어요. {b.code === "SCHEMA_NEWER" ? "더 새 버전의 Cliper에서 저장했어요. 앱을 업데이트해 주세요." : "작업 파일이 손상됐거나 읽을 수 없어요. 폴더의 파일은 그대로 있어요."}
+                    </span>
+                    <button className="btn xs subtle" onClick={() => void openPath(b.dir)}>
+                      <FolderOpen size={12} /> 폴더 열기
+                    </button>
+                  </div>
+                ))}
+                {problems.offline.map((d) => (
+                  <div key={d}>연결되지 않은 위치라 작업을 보여 줄 수 없어요: {d}</div>
+                ))}
               </div>
             </div>
           )}

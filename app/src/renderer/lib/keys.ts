@@ -135,6 +135,13 @@ export function keysFor(id: string, scope: KeyScope | undefined, overrides: Reco
   return ov ? [ov] : a.keys;
 }
 
+/** Actions on the same key that are active together with `a` (only one of them runs, E-13). */
+export function keyConflicts(a: KeyAction, overrides: Record<string, string>): KeyAction[] {
+  const mine = keysFor(a.id, a.scope, overrides);
+  const together = (x: KeyScope, y: KeyScope) => x === y || !["review", "talk"].includes(x) || !["review", "talk"].includes(y);
+  return KEY_ACTIONS.filter((b) => b !== a && together(a.scope, b.scope) && keysFor(b.id, b.scope, overrides).some((k) => mine.includes(k)));
+}
+
 export function prettyKey(k: string): string {
   return k
     .replace("ArrowLeft", "←")

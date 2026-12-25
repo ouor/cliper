@@ -30,7 +30,7 @@ export function SetlistDialog({ p }: { p: Project }) {
     const by = new Map((preview?.entries ?? []).filter((e) => e.song_id).map((e) => [e.song_id!, names(e)]));
     const n = p.songs.filter((s) => by.has(s.id) && (overwrite || !s.title.trim() || (!!by.get(s.id)!.artist && !s.artist.trim()))).length;
     close();
-    await editSongs(p.id, "세트리스트 넣기", (songs) => {
+    const saved = await editSongs(p.id, "세트리스트 넣기", (songs) => {
       for (const s of songs) {
         const v = by.get(s.id);
         if (!v) continue;
@@ -39,7 +39,7 @@ export function SetlistDialog({ p }: { p: Project }) {
       }
       return songs;
     });
-    toast(`곡 ${n}개에 제목을 넣었어요. Ctrl+Z로 되돌릴 수 있어요.`, { kind: "ok" });
+    if (saved) toast(`곡 ${n}개에 제목을 넣었어요. Ctrl+Z로 되돌릴 수 있어요.`, { kind: "ok" });
   };
 
   const run = async () => {

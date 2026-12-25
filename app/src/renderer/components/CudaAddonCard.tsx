@@ -1,4 +1,5 @@
 // GPU 가속 구성요소 (CUDA add-on): status, progress, cancel / retry / reinstall / remove.
+import { openPath } from "@/lib/files";
 import { Download, ExternalLink, FileArchive, FolderOpen, RotateCcw, Trash2, X, Zap } from "lucide-react";
 import { useApp, ask } from "@/state/app";
 import { Progress } from "@/components/common";
@@ -67,7 +68,7 @@ export function CudaAddonCard({ compact }: { compact?: boolean }) {
           <span className="faint grow" title={info.dir}>
             {info.dir}
           </span>
-          <button className="btn xs ghost" onClick={() => void window.cliper.openPath(info.dir)}>
+          <button className="btn xs ghost" onClick={() => void openPath(info.dir)}>
             <FolderOpen size={12} /> 폴더
           </button>
           <button className="btn xs ghost" disabled={active} onClick={() => void installCudaAddon({ reinstall: true })}>

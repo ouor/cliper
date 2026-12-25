@@ -5,16 +5,16 @@ import type { Project } from "@ipc/generated/Project";
 import type { Song } from "@ipc/generated/Song";
 import type { Mute } from "@ipc/generated/Mute";
 import { useWs } from "@/state/ws";
-import { ask, useApp } from "@/state/app";
+import { ask, toast, useApp } from "@/state/app";
 import { editSong, markListened, onProjectReset } from "@/state/projects";
-import { runningJobs, songProgress, startJob, useJobs } from "@/state/jobs";
+import { runningJobs, songProgress, useJobs } from "@/state/jobs";
 import { useVideo } from "@/state/video";
 import { player, usePlayer, LISTEN_KEY, LISTEN_LABEL, type ListenMode } from "@/audio/player";
 import { mutePosition, previewMutes, singOverlap, songNumbers, songTitle, unconfirmedMutes } from "@/lib/song";
 import { marginOf, partsIn, songVideo, spanFor, unseparated, vodGone } from "@/lib/video";
 import { loadPeaks, mediaUrl, type Peaks } from "@/lib/peaks";
 import { fmtTime } from "@/lib/format";
-import { fetchSongs } from "@/lib/pipeline";
+import { fetchSongs, launch } from "@/lib/pipeline";
 import { addMute, deleteMute, deleteSuggestions, endSongHere, isSuggestion, splitMute, updateMute } from "@/lib/edits";
 import { DetailTimeline, selectMute } from "./DetailTimeline";
 import { useMapData } from "./OverviewMap";
@@ -64,7 +64,8 @@ function MsField({ value, onCommit, label }: { value: number; onCommit: (v: numb
         onChange={(e) => setText(e.target.value.replace(/[^\d]/g, ""))}
         onBlur={() => {
           const v = Number(text);
-          if (text !== null && v >= 5 && v <= 2000 && Math.abs(v / 1000 - value) > 0.0005) onCommit(v / 1000);
+          if (text && (v < 5 || v > 2000)) toast("페이드는 5~2000ms 사이로 적어 주세요. 이전 값을 그대로 둬요.", { kind: "warn" });
+          else if (text && Math.abs(v / 1000 - value) > 0.0005) onCommit(v / 1000);
           setText(null);
         }}
         onKeyDown={(e) => {
@@ -95,8 +96,9 @@ function SongFadeField({ label, value, fallback, onCommit }: { label: string; va
         onChange={(e) => setText(e.target.value.replace(/[^\d.]/g, ""))}
         onBlur={() => {
           if (text !== null) {
-            const v = text.trim() === "" ? null : Math.max(0.01, Math.min(5, Number(text)));
-            if (v === null || Number.isFinite(v)) if (v !== value) onCommit(v);
+            const v = text.trim() === "" ? null : Number(text);
+            if (v !== null && !(v >= 0.01 && v <= 5)) toast("곡 페이드는 0.01~5초 사이로 적어 주세요. 이전 값을 그대로 둬요.", { kind: "warn" });
+            else if (v !== value) onCommit(v);
           }
           setText(null);
         }}
@@ -177,7 +179,7 @@ export function TalkEditor({ p }: { p: Project }) {
   const runEnsure = () => {
     if (!s) return;
     askedEnsure.add(ensureKey);
-    void startJob("stems.ensure", { id: p.id, song_ids: [s.id] }, { label: "목소리 나누기" });
+    void launch("stems.ensure", { id: p.id, song_ids: [s.id] }, { label: "목소리 나누기" });
   };
   useEffect(() => {
     if (!s || !s.enabled || !unsep.length || separating) return;
@@ -317,6 +319,15 @@ export function TalkEditor({ p }: { p: Project }) {
               <AlertTriangle size={15} /> 목소리와 반주를 나누지 못했어요 · {ensureFailed.error?.title ?? "알 수 없는 문제"}
             </div>
             {ensureFailed.error?.hint && <div className="faint">{ensureFailed.error.hint}</div>}
+            <button className="btn sm primary" onClick={runEnsure}>
+              다시 나누기
+            </button>
+          </div>
+        ) : unsep.length > 0 && lastEnsure?.status === "cancelled" ? (
+          <div className="te-progress">
+            <div className="row">
+              <AlertTriangle size={15} /> 목소리와 반주 나누기를 취소했어요
+            </div>
             <button className="btn sm primary" onClick={runEnsure}>
               다시 나누기
             </button>

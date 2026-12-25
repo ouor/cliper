@@ -1,5 +1,6 @@
 // 설정 > 저장 공간 (기획서 14.9): per-project usage, the four cleanup levels, 📌 keep.
 // Nothing is deleted unless the user presses [정리하기]; decisions always stay.
+import { openPath } from "@/lib/files";
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, FolderOpen, HardDrive, Pin, RefreshCw, Trash2 } from "lucide-react";
 import type { DropLevel } from "@ipc/generated/DropLevel";
@@ -146,7 +147,7 @@ export function StorageTab() {
         <button className="btn xs ghost" onClick={() => openSettings("general")}>
           바꾸기
         </button>
-        <button className="btn xs ghost" onClick={() => root && void window.cliper.openPath(root)}>
+        <button className="btn xs ghost" onClick={() => root && void openPath(root)}>
           <FolderOpen size={12} /> 폴더 열기
         </button>
         <button className="btn icon xs ghost" onClick={() => void load()} aria-label="다시 계산">
@@ -198,7 +199,7 @@ export function StorageTab() {
                   {gone && <span className="tag doubt st-tag">다시보기 없음</span>}
                 </span>
                 {s?.dir && (
-                  <button className="btn icon xs ghost st-pin" onClick={() => void window.cliper.openPath(s.dir!)} aria-label="작업 폴더 열기" data-tip={`작업 폴더 열기 · ${s.dir}`} data-tip-pos="left">
+                  <button className="btn icon xs ghost st-pin" onClick={() => void openPath(s.dir!)} aria-label="작업 폴더 열기" data-tip={`작업 폴더 열기 · ${s.dir}`} data-tip-pos="left">
                     <FolderOpen size={12} />
                   </button>
                 )}
@@ -262,7 +263,7 @@ export function StorageTab() {
               <span className="grow ellipsis mono" title={p}>
                 {tail(p)}
               </span>
-              <button className="btn xs ghost" onClick={() => void window.cliper.openPath(p)}>
+              <button className="btn xs ghost" onClick={() => void openPath(p)}>
                 <FolderOpen size={12} /> 열기
               </button>
               <button className="btn xs ghost" onClick={() => void removeLocation(p).then(load)} data-tip="목록에서만 빼요. 폴더와 파일은 그대로예요." data-tip-pos="left">

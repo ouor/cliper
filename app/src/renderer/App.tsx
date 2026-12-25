@@ -72,6 +72,8 @@ async function boot() {
   const settings = await window.cliper.getSettings();
   useApp.setState({ settings, settingsLoaded: true });
   applyTheme(settings.theme);
+  const aside = await window.cliper.getState<string[]>("__main.setAside");
+  if (aside?.length) toast(`앱 설정 파일이 손상돼서 따로 옮겨 두고 기본값으로 시작했어요. 작업 파일은 그대로예요.\n${aside.join("\n")}`, { kind: "warn", ttl: 15000 });
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => applyTheme(useApp.getState().settings.theme));
   if (settings.audioSinkId) void player.setSink(settings.audioSinkId);
 

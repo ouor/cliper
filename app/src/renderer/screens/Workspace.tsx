@@ -281,11 +281,11 @@ function NextBanner({ p }: { p: Project }) {
 async function askOvernight(p: Project) {
   const r = await ask({
     title: "밤새 전부 처리할까요?",
-    body: ["확인한 곡 전부 영상 받기 → 목소리와 반주 나누기 → 멘트 제안까지 차례로 해요. 처리 중에는 PC가 절전 모드로 들어가지 않아요.", "멘트 제안은 사람이 확인해야 해서 내보내기는 기본으로 하지 않아요."],
+    body: ["확인한 곡 전부 영상 받기 → 목소리와 반주 나누기 → 멘트 제안까지 차례로 해요. 처리 중에는 PC가 절전 모드로 들어가지 않아요.", "멘트 제안은 사람이 확인해야 해서 내보내기는 기본으로 하지 않아요. 내보내기까지 하면 이미 확인한 멘트만 지우고, 확인 전 제안은 그대로 둬요."],
     icon: "question",
     buttons: [
       { id: "cancel", label: "취소", kind: "ghost" },
-      { id: "export", label: "멘트 지우기 없이 내보내기까지", kind: "subtle" },
+      { id: "export", label: "내보내기까지 (확인한 멘트만 지우기)", kind: "subtle" },
       { id: "ok", label: "시작하기", kind: "primary" },
     ],
   });
@@ -530,7 +530,7 @@ export function Workspace({ projectId }: { projectId: string }) {
           if (!s) return;
           const d = id === "edge.back" ? -0.1 : 0.1;
           const edge = st.lastEdge;
-          void setEdge(projectId, s.id, edge, s[edge] + d, { label: "경계 미세 조정" });
+          void setEdge(projectId, s.id, edge, s[edge] + d, { label: "경계 미세 조정", merge: true });
           return;
         }
         case "song.title":
