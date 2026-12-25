@@ -194,7 +194,8 @@ export function ExportView({ p }: { p: Project }) {
   }, [lackingKey, p.id]);
   const mp4Bps = quality.videoK && preset !== "fast" ? ((quality.videoK + quality.audioK) * 1000) / 8 : (p.source?.variants[0]?.bandwidth || 8e6) / 8;
   const estBytes = preset === "audio" ? totalDur * (format === "wav" ? 384000 : format === "flac" ? 200000 : 40000) : preset === "editor" ? totalDur * 384000 * 4 + (alsoRender ? totalDur * mp4Bps : 0) : totalDur * mp4Bps;
-  const estSec = preset === "fast" ? selected.length * 4 : preset === "audio" ? selected.length * 3 : preset === "editor" ? selected.length * 8 : totalDur * 0.15;
+  // seconds of work per second of song, measured (RTX 3090, 1080p): loudness on or off makes no real difference
+  const estSec = totalDur * (preset === "fast" ? 0.085 : preset === "audio" ? 0.045 : preset === "editor" ? 0.005 + (alsoRender ? 0.18 : 0) : 0.18);
   const unconfSongs = selected.filter((s) => s.mute_enabled && unconfirmedMutes(s) > 0);
   const notListened = selected.filter((s) => s.mute_enabled && s.mutes.some((m) => m.confirmed) && !s.listened);
   // nobody looked for talk there yet (not separated): that is not "no talk"
