@@ -64,8 +64,16 @@ module.exports = {
   },
   // electronDist copies Electron's default_app.asar too; the app must never fall back to it
   afterPack: async (ctx) => {
-    const { rmSync } = require("node:fs");
+    const { copyFileSync, lstatSync, rmSync } = require("node:fs");
     rmSync(join(ctx.appOutDir, "resources", "default_app.asar"), { force: true });
+    // cargo may link the onnxruntime DLLs from its cache: a release needs the files themselves (7-Zip fails on links)
+    const engine = join(ctx.appOutDir, "resources", "engine");
+    for (const f of readdirSync(engine)) {
+      const p = join(engine, f);
+      if (!lstatSync(p).isSymbolicLink()) continue;
+      rmSync(p);
+      copyFileSync(join(engineDir, f), p);
+    }
   },
   win: {
     target: [
